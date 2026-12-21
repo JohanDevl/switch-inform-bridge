@@ -15,6 +15,22 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
+    # Breaking (0.x minor or major) bumps of the inform cipher stack are
+    # migrated by hand, not proposed weekly: aes 0.9 only builds with
+    # cbc 0.2 and aes-gcm 0.11 (cipher 0.5 traits), needs code changes, and
+    # requires Rust 1.89 (above our rust-version), with MSRV raises allowed in
+    # its patch releases (see #14). Patch and minor releases of the current
+    # lines still arrive in the cargo-minor-patch group. This block sets
+    # target-branch, so its options do not apply to Dependabot security
+    # updates, which keep coming; the weekly cargo-deny audit (audit.yml)
+    # flags any RustSec advisory too.
+    ignore:
+      - dependency-name: aes
+        update-types: ["version-update:semver-major"]
+      - dependency-name: aes-gcm
+        update-types: ["version-update:semver-major"]
+      - dependency-name: cbc
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
