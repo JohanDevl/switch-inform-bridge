@@ -13,7 +13,7 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 ## [Unreleased]
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-21
 
 First version: step 1 of the project, **read-only**. In production against a
 NETGEAR GS810EMX since 2026-12-21.
