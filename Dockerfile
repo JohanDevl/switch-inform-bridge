@@ -38,8 +38,11 @@ COPY crates ./crates
 ARG TARGETARCH
 # Optional cap on parallel rustc jobs (shared CI hosts); empty = all CPUs.
 ARG CARGO_BUILD_JOBS=
-RUN --mount=type=cache,target=/usr/local/cargo/registry,id=sib-cargo-registry \
-    --mount=type=cache,target=/src/target,id=sib-target-${TARGETARCH} \
+# Caches per target architecture, locked: both platforms build in parallel,
+# and cargo's own package lock lives outside the registry mount, so a shared
+# registry cache races on unpacking.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=sib-cargo-registry-${TARGETARCH},sharing=locked \
+    --mount=type=cache,target=/src/target,id=sib-target-${TARGETARCH},sharing=locked \
     set -eux; \
     case "$TARGETARCH" in \
       amd64) target=x86_64-unknown-linux-musl; gnu=x86_64-linux-gnu ;; \
