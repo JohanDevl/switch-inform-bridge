@@ -18,7 +18,10 @@ yanked = "deny"
 ignore = []
 
 [licenses]
-# Permissive licences only (the project is MIT).
+# Permissive licences only (the project is MIT). The list is a policy, not
+# an inventory: an entry no crate uses today (BSD-2-Clause since zerocopy left
+# the tree) stays allowed without a warning.
+unused-allowed-license = "allow"
 allow = [
   "MIT",
   "Apache-2.0",
