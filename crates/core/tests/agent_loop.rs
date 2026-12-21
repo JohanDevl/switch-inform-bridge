@@ -1,0 +1,212 @@
+//! End-to-end inform loop against a fake controller (local TCP, no UniFi needed):
+//! adoption switches the key and cipher, controller config is acknowledged but
+//! never reaches the backend, and informs never trigger switch reads.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use switch_inform_core::agent::Agent;
+use switch_inform_core::codec::{self, Cipher};
+use switch_inform_core::payload::DeviceIdentity;
+use switch_inform_core::poller::{self, PollPolicy, SnapshotCache};
+use switch_inform_core::state::StateStore;
+use switch_inform_core::{
+    models, AuthKey, BackendError, HardwareInfo, PortMedia, PortSpec, PortState, SwitchBackend,
+    SwitchSnapshot,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+const DEVICE_KEY: &str = "00112233445566778899aabbccddeeff";
+
+struct CountingBackend {
+    reads: AtomicU32,
+    writes: AtomicU32,
+}
+
+#[async_trait]
+impl SwitchBackend for CountingBackend {
+    fn hardware(&self) -> HardwareInfo {
+        HardwareInfo {
+            vendor: "test".into(),
+            model: "test".into(),
+            poe: false,
+            ports: (1..=10)
+                .map(|i| PortSpec {
+                    index: i,
+                    media: PortMedia::Copper,
+                    max_speed_mbps: if i <= 2 { 10_000 } else { 1_000 },
+                })
+                .collect(),
+        }
+    }
+    async fn read(&self) -> Result<SwitchSnapshot, BackendError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(SwitchSnapshot {
+            taken_at: SystemTime::now(),
+            model_read: None,
+            firmware_read: None,
+            ports: (1..=10)
+                .map(|i| PortState {
+                    index: i,
+                    up: i == 1,
+                    speed_mbps: if i == 1 { 10_000 } else { 0 },
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect(),
+            mac_table: vec![],
+            uptime_s: None,
+        })
+    }
+    async fn set_port_enabled(&self, _port: u16, _enabled: bool) -> Result<(), BackendError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Err(BackendError::Unsupported)
+    }
+}
+
+/// Minimal controller: first reply adopts (setparam with a device key and GCM,
+/// plus port config), then answers noop. Records what it decoded.
+async fn fake_controller(listener: TcpListener, seen: Arc<Mutex<Vec<(Cipher, Value)>>>) {
+    let mut n = 0u32;
+    loop {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let body = loop {
+            let r = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..r]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                while buf.len() < pos + 4 + len {
+                    let r = sock.read(&mut tmp).await.unwrap();
+                    buf.extend_from_slice(&tmp[..r]);
+                }
+                break buf[pos + 4..pos + 4 + len].to_vec();
+            }
+        };
+        let device_key = AuthKey::from_hex(DEVICE_KEY).unwrap();
+        let (header, json, key) = match codec::decode(&body, &AuthKey::default_key()) {
+            Ok((h, v)) => (h, v, AuthKey::default_key()),
+            Err(_) => {
+                let (h, v) = codec::decode(&body, &device_key).unwrap();
+                (h, v, device_key.clone())
+            }
+        };
+        let cipher = if header.flags & codec::FLAG_GCM != 0 {
+            Cipher::Gcm
+        } else {
+            Cipher::Cbc
+        };
+        seen.lock().unwrap().push((cipher, json));
+        let reply = if n == 0 {
+            json!({
+                "_type": "setparam",
+                "mgmt_cfg": format!("cfgversion=abc\nauthkey={DEVICE_KEY}\nuse_aes_gcm=true\n"),
+                "system_cfg": "switch.port.3.enabled=disabled\n",
+                "port_overrides": [{"port_idx": 3, "enable": false}]
+            })
+        } else {
+            json!({"_type": "noop", "interval": 10})
+        };
+        n += 1;
+        let pkt = codec::encode(reply.to_string().as_bytes(), header.mac, &key, cipher).unwrap();
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-binary\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", pkt.len());
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.write_all(&pkt).await.unwrap();
+        let _ = sock.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn adoption_then_many_informs_use_cache_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/inform", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    tokio::spawn(fake_controller(listener, seen.clone()));
+
+    let backend = Arc::new(CountingBackend {
+        reads: AtomicU32::new(0),
+        writes: AtomicU32::new(0),
+    });
+    let cache = SnapshotCache::new();
+    let (tx, rx) = watch::channel(false);
+    let poll = tokio::spawn(poller::run(
+        backend.clone(),
+        cache.clone(),
+        PollPolicy::new(Duration::from_secs(60), Duration::from_secs(900)),
+        rx,
+    ));
+    // Wait for the first read to land in the cache.
+    for _ in 0..100 {
+        if cache.get().await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::new(dir.path().join("state.json"));
+    let agent = Agent {
+        identity: DeviceIdentity {
+            mac: "02:00:00:00:00:01".parse().unwrap(),
+            ip: "192.0.2.10".into(),
+            hostname: "test".into(),
+            model: models::by_code("USLP8P").unwrap(),
+            firmware: "1.0.0".into(),
+            inform_url: url,
+            inform_ip: "127.0.0.1".into(),
+            uplink_port: 1,
+        },
+        hardware: backend.hardware(),
+        cache: cache.clone(),
+        store,
+        started: Instant::now(),
+    };
+    let client = reqwest::Client::new();
+    let mut state = agent.store.load().unwrap();
+    for _ in 0..20 {
+        let reply = agent
+            .inform_once(&client, &agent.identity, &state)
+            .await
+            .unwrap();
+        let out = switch_inform_core::response::handle(&reply, &mut state);
+        if out.state_changed {
+            agent.store.save(&state).unwrap();
+        }
+    }
+
+    // Adoption: first inform in CBC with the factory key, the rest in GCM with the device key.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 20);
+    assert_eq!(seen[0].0, Cipher::Cbc);
+    assert_eq!(seen[0].1["default"], true);
+    assert!(seen[1..]
+        .iter()
+        .all(|(c, v)| *c == Cipher::Gcm && v["default"] == false && v["cfgversion"] == "abc"));
+    // Ten ports reported from the cache.
+    assert_eq!(seen[19].1["port_table"].as_array().unwrap().len(), 10);
+    assert_eq!(seen[19].1["port_table"][0]["speed"], 10_000);
+    // Persisted key, never the factory one.
+    let reloaded = agent.store.load().unwrap();
+    assert!(reloaded.adopted && !reloaded.authkey.is_default());
+    // 20 informs, one switch read, and the port config never reached the backend.
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+
+    tx.send(true).unwrap();
+    poll.await.unwrap();
+}
