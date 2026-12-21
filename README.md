@@ -1,44 +1,73 @@
+<div align="center">
+
 # switch-inform-bridge
 
-Show a **non-UniFi managed switch** in a **UniFi Network** controller, without
-touching the switch firmware. A small Rust daemon speaks the UniFi *inform*
-protocol on behalf of the switch and feeds the controller with the real port
-state, read from the switch's own web interface.
+**Show a non-UniFi managed switch in UniFi Network: no flashing, no firmware change, read-only.**
 
-**Read-only.** Configuration pushed by the controller (port profiles, VLANs,
-PoE, firmware upgrades, reboots) is received, logged and acknowledged so the
-device stays adopted, but it is **never applied** to the switch. This release
-contains no code able to change a setting on the switch.
+[![CI](https://github.com/JohanDevl/netgear-unifi-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JohanDevl/netgear-unifi-bridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/JohanDevl/netgear-unifi-bridge?sort=semver)](https://github.com/JohanDevl/netgear-unifi-bridge/releases/latest)
+[![Image](https://img.shields.io/badge/ghcr.io-switch--inform--bridge-2496ED?logo=docker&logoColor=white)](https://github.com/JohanDevl/netgear-unifi-bridge/pkgs/container/switch-inform-bridge)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](Cargo.toml)
+[![Switch access: read-only](https://img.shields.io/badge/switch%20access-read--only-success)](#safety-guarantees)
 
-> Not affiliated with or endorsed by Ubiquiti Inc. "UniFi" is used only to
-> describe compatibility. NETGEAR is a trademark of its owner.
+</div>
 
-| Driver | Model | Status |
-|---|---|---|
-| `netgear-plus` | GS810EMX (Nighthawk SX10), firmware 1.7.1.3 | tested |
-| `netgear-plus` | GS110EMX | untested |
-| `netgear-plus` | XS512EM | untested (no 12-port UniFi model in the table: set `unifi_model` yourself) |
+A small Rust daemon speaks the UniFi *inform* protocol **on behalf of** a
+switch that is not a UniFi device, and feeds the controller with the switch's
+real port state, read from the switch's own web interface. The switch appears
+in UniFi Network next to your UniFi gear, with its ports, link speeds, traffic
+and its place in the topology.
 
-## Warning
+> **Not affiliated with Ubiquiti or Netgear.** "UniFi" and "NETGEAR" are
+> trademarks of their owners and are used only to describe compatibility.
 
-* **The switch web UI is fragile.** Consumer "Plus" switches accept a single
-  web session, and some firmwares freeze or reboot on unexpected requests (for
-  example replaying an expired session token). The bridge is built around this:
-  an allow-list of five requests, one login per session, a hard deadline, and a
-  logout on every path. Do not loosen these limits.
-* **One session at a time.** While the bridge reads the switch (about 4.3 s
-  per read on a GS810EMX, logout included), you cannot log in to its web UI,
-  and if you are logged in, the bridge's read fails (it backs off and retries
-  later). Do not run two tools that read the same switch.
-* **Conservative interval.** The default (and minimum) is one read per minute.
-  Informs to the controller are answered from a cache and never trigger a read.
-* Models other than the GS810EMX are **untested**.
+## Contents
+
+- [Why an inform proxy](#why-an-inform-proxy)
+- [How it works](#how-it-works)
+- [Supported hardware](#supported-hardware)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Safety guarantees](#safety-guarantees)
+- [Known limitations](#known-limitations)
+- [Troubleshooting and FAQ](#troubleshooting-and-faq)
+- [Adding a driver](#adding-a-driver)
+- [Development](#development)
+- [Versioning and releases](#versioning-and-releases)
+- [Credits](#credits)
+- [License](#license)
+
+## Why an inform proxy
+
+UniFi Network only manages devices that talk *inform* to it. Consumer and
+"smart" switches (NETGEAR Plus and others) do not, and they cannot be flashed
+with UniFi firmware. Rather than touching the switch, the bridge:
+
+* **impersonates** a UniFi switch towards the controller (adoption, device
+  key, periodic informs), with a UniFi model chosen from the real port layout;
+* **reads** the switch through the same web UI you would use, at most once a
+  minute, with a strict allow-list of pages;
+* **never writes** to the switch. Configuration pushed by the controller (port
+  profiles, VLANs, PoE, firmware upgrades, reboots) is received, logged and
+  acknowledged so the device stays adopted, but it is **never applied**. This
+  version contains no code able to change a setting on the switch.
+
+Nothing is installed on the switch and nothing changes on it: removing the
+bridge leaves the switch exactly as it was.
 
 ## How it works
 
-```
- UniFi Network  <-- inform (HTTP, AES) every ~10 s --  switch-inform-bridge  -- 1 read / min (HTTP) -->  switch web UI
-  controller    -- setparam / noop / upgrade ------->   (cache + state)        <-- HTML pages ---------
+```mermaid
+flowchart LR
+    SW["NETGEAR switch<br/>web UI (HTTP)"]
+    BR["switch-inform-bridge<br/>cache + adoption state"]
+    UC["UniFi Network<br/>controller"]
+
+    BR -- "1 read / min:<br/>login, 2 pages, logout" --> SW
+    SW -. "HTML pages" .-> BR
+    BR -- "inform every ~10 s<br/>(AES-CBC / AES-GCM)" --> UC
+    UC -. "setparam / noop / upgrade<br/>(logged, never applied)" .-> BR
 ```
 
 * **Inform side** (`crates/core`): TNBU framing, AES-128-CBC and AES-128-GCM,
@@ -47,28 +76,39 @@ contains no code able to change a setting on the switch.
   AES-GCM. The key is stored in a JSON state file created with mode `0600`.
   The bridge only ever posts to the configured inform URL: URLs suggested by
   the controller are ignored. It sends **no discovery broadcast**: you adopt it
-  by pointing it at your controller (see below).
+  by pointing it at your controller.
 * **Switch side** (`crates/backend-netgear-plus`): one read is
   `GET /` (login page, random `rand`) -> `POST /homepage.html`
   (`md5(merge(password, rand))`) -> `GET /iss/specific/port_settings.html` ->
   `GET /iss/specific/interface_stats.html` -> `GET /iss/specific/logout.html`.
-  Every other method or path is refused by a guard before reaching the
-  network; the logout runs after errors, timeouts and panics, and a cancelled
-  read spawns its logout from `Drop`. The session token is never reused after
-  the logout.
+  See [Safety guarantees](#safety-guarantees).
 * **Cache** (`crates/core/src/poller.rs`): a single task reads the switch at
   the configured interval (minimum 60 s, exponential back-off up to 15 min on
-  failures) and keeps the last snapshot. Byte rates are computed from two
-  consecutive successful reads (byte delta / time delta) and stay constant
-  until the next read: every inform served from the cache reports the same
-  rate, with no drop to zero between reads (the byte counters themselves are
-  ramped between reads, see "Topology"). A counter going backwards (switch
-  reboot, cleared counters) or a delta above what the link can carry gives a
-  rate of 0 for that interval instead of a spike; after a failed read the next
-  good one averages over the whole gap. If no read has succeeded for
+  failures) and keeps the last snapshot. Informs are answered from this cache
+  and never trigger a read. If no read has succeeded for
   `poll.stale_after_intervals` intervals (default 5, i.e. 5 minutes), the
   bridge **stops informing** until a read succeeds again: the controller shows
   the device offline rather than a frozen state (ports up, counters stuck).
+* **Traffic**: the controller computes the rates it displays from the byte
+  counters of consecutive informs. Since the switch is read once a minute and
+  informs go out every ~10 s, the bridge reports byte counters that **ramp
+  linearly over one read interval** between two real reads, so the controller
+  shows a steady rate instead of zeros and spikes (see
+  [Traffic counters](#traffic-counters)).
+
+Screenshots of the result in UniFi Network belong in [`docs/`](docs/), with
+documentation values only (see [docs/README.md](docs/README.md)).
+
+## Supported hardware
+
+| Driver | Model | Ports | Status |
+|---|---|---|---|
+| `netgear-plus` (NETGEAR "Plus" EMx web UI) | **GS810EMX** (Nighthawk SX10), firmware 1.7.1.3 | 2 x 10G + 8 x 1G RJ45 | **tested**, in production |
+| `netgear-plus` | GS110EMX | 8 x 1G + 2 x 10G RJ45 | untested |
+| `netgear-plus` | XS512EM | 12 x 10G (2 combo SFP+) | untested (no 12-port UniFi model in the table: set `unifi_model` yourself) |
+
+Untested models log a warning at start-up. Other switch families need a new
+driver: see [Adding a driver](#adding-a-driver).
 
 ### Impersonated UniFi model
 
@@ -84,7 +124,7 @@ on every port. Ports are reported 1:1, so the controller draws the two 10G
 ports as "SFP+ 1/2" (ports 9-10) while the real multi-gig ports of the
 GS810EMX are ports 1-2; the speed shown for each port is the real one.
 
-### Firmware upgrades
+### Firmware version
 
 The controller marks a device "upgradable" whenever the reported version
 differs from the latest release it knows for the model, even a higher one. The
@@ -92,15 +132,163 @@ bridge reports `7.6.11.17272` by default (latest USW release known to
 Network 10.6), configurable with `inform.firmware`. Upgrade commands, manual
 or automatic, are logged and ignored; the device stays connected.
 
+## Quick start
+
+You need the switch's web UI password, its IP, your controller's inform URL
+(`http://<controller>:8080/inform`), and a host on the same network (amd64 or
+arm64: a NAS, a Raspberry Pi, a Mac with Docker...).
+
+1. Write `config.toml` from [`config.example.toml`](config.example.toml) (see
+   [Configuration](#configuration)) and validate it with `check` (no network
+   I/O).
+2. Put the web UI password in a file readable only by you:
+   `printf '%s\n' 'your-password' > switch_password && chmod 600 switch_password`.
+3. Start the bridge with one of the three options below, then adopt the device
+   (see [Adoption](#adoption)).
+
+### Docker Compose (recommended)
+
+Multi-arch image (`linux/amd64`, `linux/arm64`):
+`ghcr.io/johandevl/switch-inform-bridge`.
+
+```yaml
+services:
+  switch-inform-bridge:
+    image: ghcr.io/johandevl/switch-inform-bridge:latest   # or pin a version, e.g. :0.1.0
+    restart: unless-stopped
+    stop_grace_period: 30s
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - ./switch_password:/run/secrets/switch_password:ro
+      - switch-inform-bridge-data:/data
+volumes:
+  switch-inform-bridge-data:
+```
+
+```sh
+docker compose run --rm switch-inform-bridge --config /config/config.toml check
+docker compose up -d
+docker compose logs -f switch-inform-bridge
+```
+
+Plain Docker:
+
+```sh
+docker run -d --name switch-inform-bridge --restart unless-stopped \
+  --stop-timeout 30 \
+  -v "$PWD/config.toml:/config/config.toml:ro" \
+  -v "$PWD/switch_password:/run/secrets/switch_password:ro" \
+  -v switch-inform-bridge-data:/data \
+  ghcr.io/johandevl/switch-inform-bridge:latest
+```
+
+The image is distroless (`gcr.io/distroless/static-debian12:nonroot`, about
+15 MB, no shell) with a static binary, runs as a non-root user (uid/gid
+**65532**) and needs no capability. It must reach the switch (HTTP, port 80)
+and the controller (inform port, 8080 by default).
+
+* **State directory (`/data`).** It holds the device key received at
+  adoption; if it is lost, the device cannot reconnect after a restart until
+  it is forgotten in the controller. A **named volume** (as above) is
+  initialised from the image and already belongs to 65532. A **bind mount**
+  (e.g. a Synology shared folder) is not: create the directory and give it to
+  the bridge's user first:
+
+  ```sh
+  mkdir -p /volume1/docker/switch-inform-bridge/data
+  sudo chown 65532:65532 /volume1/docker/switch-inform-bridge/data
+  # then: -v /volume1/docker/switch-inform-bridge/data:/data
+  ```
+
+  The bridge checks at startup that it can write there and **refuses to
+  start** otherwise, with a message pointing to this `chown`.
+* **Stop timeout (30 s).** On `SIGTERM` the bridge lets a switch session in
+  progress finish and log out. The worst case (read hitting its 8 s deadline,
+  then the logout and its timeout) is about 17 s, more than Docker's default
+  10 s before `SIGKILL`: set `--stop-timeout 30` / `stop_grace_period: 30s`,
+  otherwise a stop during a read can leave the switch's web session open
+  until it times out on the switch.
+
+### Release binary
+
+Each [release](https://github.com/JohanDevl/netgear-unifi-bridge/releases)
+ships static Linux binaries (musl, no runtime dependency) for `x86_64` and
+`aarch64`, with their SHA-256:
+
+```sh
+v=0.1.0; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
+base=https://github.com/JohanDevl/netgear-unifi-bridge/releases/download/v$v
+curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz"
+curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz.sha256"
+sha256sum -c "switch-inform-bridge-v$v-$t.tar.gz.sha256"
+tar -xzf "switch-inform-bridge-v$v-$t.tar.gz"
+./switch-inform-bridge-v$v-$t/switch-inform-bridge --config config.toml check
+```
+
+Run it under a service manager (systemd, launchd...) with a stop timeout of
+at least 30 s, as a dedicated user that owns the `state_file` directory.
+
+### From source
+
+Rust **1.88** or newer:
+
+```sh
+git clone https://github.com/JohanDevl/netgear-unifi-bridge.git
+cd netgear-unifi-bridge
+cargo build --release --locked
+./target/release/switch-inform-bridge --config config.toml check
+```
+
+Or build the image yourself, for both architectures on any host: the
+Dockerfile cross-compiles, no emulation is needed.
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 -t switch-inform-bridge .
+```
+
+### Commands
+
+```sh
+switch-inform-bridge --config config.toml check      # validate, print model mapping, no I/O
+switch-inform-bridge --config config.toml read-once  # one read of the switch, JSON to stdout (no secrets)
+switch-inform-bridge --config config.toml run        # the daemon (default)
+```
+
+`--config` defaults to `/config/config.toml`. Log level: `RUST_LOG`
+(default `info`).
+
+### Adoption
+
+1. Start the bridge. It informs the controller with the factory key; the
+   device appears as **pending adoption** (`USW Pro 8 PoE` for a GS810EMX).
+2. Click **Adopt** in the controller. The controller answers with the device
+   key; the bridge stores it in `state_file` and switches to AES-GCM.
+3. The device becomes **Online** with its ports, speeds and counters.
+
+Stopping the bridge (SIGTERM, or Ctrl-C during `read-once`) lets any switch
+session in progress finish and log out before exiting.
+
+### Rolling back
+
+1. In the controller: device -> settings -> **Remove (Forget)**.
+2. Stop and remove the container (`docker compose down`).
+3. Delete the state volume (`docker volume rm <project>_switch-inform-bridge-data`).
+
+Nothing has to be undone on the switch: the bridge never changes its
+configuration.
+
 ## Configuration
 
-`config.example.toml`:
+A TOML file; unknown keys are rejected. All addresses below and in
+[`config.example.toml`](config.example.toml) are **documentation values**
+(RFC 5737 IPs, RFC 7042 `00:00:5e:00:53:xx` MACs, locally administered `02:…`
+MACs): replace them with yours.
 
 ```toml
 [switch]
 driver = "netgear-plus"
 model = "GS810EMX"
-host = "192.0.2.10"                    # switch web UI address
+host = "192.0.2.10"                              # switch web UI address
 password_file = "/run/secrets/switch_password"   # or env SIB_SWITCH_PASSWORD
 
 [poll]
@@ -110,7 +298,7 @@ stale_after_intervals = 5              # no good read for 5 intervals: stop info
 
 [inform]
 url = "http://192.0.2.1:8080/inform"   # controller inform URL
-mac = "02:00:00:00:00:01"              # MAC shown in the controller (see "Which MAC")
+mac = "00:00:5e:00:53:01"              # the switch's own MAC (see "Which MAC")
 ip = "192.0.2.10"                      # IP shown in the controller
 hostname = "gs810emx"
 unifi_model = "auto"                   # or e.g. "USLP8P"
@@ -120,23 +308,41 @@ state_file = "/data/state.json"
 [inform.uplink_neighbor]               # optional, recommended (see "Topology")
 chassis_mac = "00:00:5e:00:53:fe"      # MAC of the upstream device, as shown in the controller
 port = 5                               # its port the switch is plugged into
-port_mac = "00:00:5e:00:53:05"         # optional: MAC of that port (LLDP port ID), see "Topology"
+port_mac = "00:00:5e:00:53:05"         # optional: MAC of that port (LLDP port ID)
 
-# [[inform.static_clients]]            # optional, repeatable (see "Clients behind the switch")
-# mac = "00:00:5e:00:53:21"
-# port = 3
-# name = "nas"
+[[inform.static_clients]]              # optional, repeatable (see "Clients behind the switch")
+mac = "00:00:5e:00:53:21"
+port = 3
+name = "nas"
 ```
 
-* **Password**: first line of `password_file` (e.g. a Docker secret), or the
-  `SIB_SWITCH_PASSWORD` environment variable. Never on the command line, never
-  logged, zeroed on drop.
-* **Inform URL**: if it uses a host name, the bridge resolves it (the
-  controller rejects informs whose `inform_ip` is not an IP address).
+### Reference
 
-All addresses in this README and in `config.example.toml` are documentation
-values (RFC 5737 IPs, RFC 7042 `00:00:5e:00:53:xx` MACs, locally administered
-`02:…` MACs).
+| Key | Default | Description |
+|---|---|---|
+| `switch.driver` | required | `netgear-plus` (the only driver today). |
+| `switch.model` | required | `GS810EMX`, `GS110EMX` or `XS512EM` (case-insensitive). |
+| `switch.host` | required | IP or host name of the web UI (plain HTTP). Not needed in lab mode. |
+| `switch.password_file` | none | File whose first line is the web UI password. If absent, the `SIB_SWITCH_PASSWORD` environment variable is used. Never on the command line, never logged, zeroed on drop. |
+| `switch.fixtures_dir` | none | Lab mode: serve captured pages from this directory, contact no switch. |
+| `poll.interval_secs` | `60` | Seconds between two reads of the switch. Minimum 60. |
+| `poll.max_backoff_secs` | `900` | Ceiling of the exponential back-off after failed reads. |
+| `poll.stale_after_intervals` | `5` | Intervals without a successful read before informs pause (the device shows offline). Minimum 2. |
+| `inform.url` | required | Controller inform URL (`http(s)://…/inform`). A host name is resolved (the controller rejects informs whose `inform_ip` is not an IP address). |
+| `inform.mac` | required | MAC presented to the controller. See [Which MAC](#which-mac). |
+| `inform.ip` | required | IP shown in the controller (usually the switch's). |
+| `inform.hostname` | `switch-inform-bridge` | Name shown in the controller. |
+| `inform.unifi_model` | `auto` | UniFi model code to impersonate, or `auto` (from the port layout). |
+| `inform.firmware` | `7.6.11.17272` | Firmware version reported to the controller. |
+| `inform.uplink_port` | `1` | Switch port (1-based) cabled to the gateway or upstream switch. |
+| `inform.state_file` | required | Adoption state (device key), created with mode `0600`. |
+| `inform.uplink_neighbor.chassis_mac` | required in the table | MAC of the upstream device, as the controller shows it. Unicast, not `inform.mac`. |
+| `inform.uplink_neighbor.port` | required in the table | Port (1-based) of the upstream device the switch is plugged into. |
+| `inform.uplink_neighbor.port_mac` | none | MAC of that upstream port (a UniFi gateway lists it in its `port_table[].mac`), sent as the LLDP port ID. |
+| `inform.uplink_neighbor.port_id` | `Port <port>` | Free-form LLDP port ID instead of `port_mac` (mutually exclusive). |
+| `inform.static_clients[].mac` | required in an entry | MAC of a client plugged into the switch. Unicast, declared once, neither `inform.mac` nor the uplink neighbour. |
+| `inform.static_clients[].port` | required in an entry | Switch port (1-based) it is plugged into; must exist, never `uplink_port`. |
+| `inform.static_clients[].name` | none | Free text for you; never sent to the controller. |
 
 ### Which MAC
 
@@ -195,25 +401,24 @@ MAC, and draws the edge in the topology.
 `port_id`, nor from `last_uplink`. It takes it from the upstream device:
 either from that device's own LLDP table (filled by the LLDP frames UniFi
 switches and APs send, which the bridge cannot emit for the switch), or by
-finding the upstream device in the uplink
-port's `mac_table`, then this switch in the upstream device's
-`downlink_table`, the port where it sees the switch's MAC. That is why the
-bridge reports `chassis_mac` on the uplink port, and why "Which MAC" above
-recommends the switch's real MAC: the gateway sees that one on its port. In
-a 10.6 lab, a child bridge reported by its parent on port 3 gets
-`uplink_remote_port: 3` and `uplinkPortNumber: 3`; without either half, the
-port stays unknown (`uplinkPortNumber: 0`). `port_mac` (the upstream port's
-MAC, e.g. the gateway's `port_table[].mac` for that port) makes the LLDP row
-look like a UniFi device's; `port` stays the port number reported in
+finding the upstream device in the uplink port's `mac_table`, then this switch
+in the upstream device's `downlink_table`, the port where it sees the switch's
+MAC. That is why the bridge reports `chassis_mac` on the uplink port, and why
+[Which MAC](#which-mac) recommends the switch's real MAC: the gateway sees that
+one on its port. In a 10.6 lab, a child bridge reported by its parent on
+port 3 gets `uplink_remote_port: 3` and `uplinkPortNumber: 3`; without either
+half, the port stays unknown (`uplinkPortNumber: 0`). `port_mac` (the upstream
+port's MAC, e.g. the gateway's `port_table[].mac` for that port) makes the
+LLDP row look like a UniFi device's; `port` stays the port number reported in
 `last_uplink`.
 
-Without it, the controller only learns the uplink from the gateway's own
-forwarding table. The switch itself sends very little traffic (the bridge,
-not the switch, talks to the controller), so its MAC can age out of the
-gateway's table: the link then **comes and goes**, and the device reports no
-`uplink_mac` of its own. Configure the neighbour even when
-`inform.mac` is the switch's real MAC; `chassis_mac` is the MAC the controller
-shows for the gateway (or upstream switch).
+Without a neighbour, the controller only learns the uplink from the gateway's
+own forwarding table. The switch itself sends very little traffic (the
+bridge, not the switch, talks to the controller), so its MAC can age out of
+the gateway's table: the link then **comes and goes**, and the device reports
+no `uplink_mac` of its own. Configure the neighbour even when `inform.mac` is
+the switch's real MAC; `chassis_mac` is the MAC the controller shows for the
+gateway (or upstream switch).
 
 The neighbour is **declared, not read**: if the switch's cable moves to
 another port of the gateway (or to another upstream device), the topology
@@ -222,10 +427,10 @@ bridge.
 
 ### Clients behind the switch (`static_clients`)
 
-The GS810EMX/EMx web UI has **no MAC address table** (see "Known
-limitations"): the bridge cannot learn which device is plugged into which
-port, so by default the controller shows the clients behind the switch
-directly under the gateway port the switch is plugged into.
+The GS810EMX/EMx web UI has **no MAC address table** (see
+[Known limitations](#known-limitations)): the bridge cannot learn which device
+is plugged into which port, so by default the controller shows the clients
+behind the switch directly under the gateway port the switch is plugged into.
 
 As an option, you can **declare** the clients you know are plugged into a
 given port:
@@ -267,17 +472,19 @@ port = 3
 * Suited to stable wired clients (a PC, a NAS and the VMs/containers behind
   it). A laptop that moves between Wi-Fi and a desk port is better left out.
 
-**Traffic.** The controller computes the rates it displays (`rx_bytes-r`,
-`tx_bytes-r` of each port and of the uplink) **itself, from the byte counters
-of consecutive informs**; the `*-r` values the bridge sends are overwritten.
-The switch is read once a minute while informs go out every ~10 s, so raw
-counters would show 0 most of the time and a spike when they move (seen in a
-Network 10.6 lab: 0, 0, 0, then 3x the real rate). The bridge therefore
-reports byte counters that **ramp linearly over one read interval** from the
-previous read's values to the last read's values: their slope is the rate
-measured between two real reads, and they never exceed a value actually read
-(they lag one interval behind the switch). Each direction (rx, tx) of each
-port is handled on its own:
+### Traffic counters
+
+The controller computes the rates it displays (`rx_bytes-r`, `tx_bytes-r` of
+each port and of the uplink) **itself, from the byte counters of consecutive
+informs**; the `*-r` values the bridge sends are overwritten. The switch is
+read once a minute while informs go out every ~10 s, so raw counters would
+show 0 most of the time and a spike when they move (seen in a Network 10.6
+lab: 0, 0, 0, then 3x the real rate). The bridge therefore reports byte
+counters that **ramp linearly over one read interval** from the previous
+read's values to the last read's values: their slope is the rate measured
+between two real reads, and they never exceed a value actually read (they lag
+one interval behind the switch). Each direction (rx, tx) of each port is
+handled on its own:
 
 * a counter that goes **backwards** (switch reboot, counters cleared) is
   reported as read, without a ramp, so that the controller sees the reset.
@@ -300,115 +507,123 @@ device-level `bytes`, `rx_bytes`, `tx_bytes`, `*-r`, `rx_rate`, `tx_rate`
 Rates appear two poll intervals after the start (the first interval has no
 previous read), then change once per read.
 
-Commands:
+## Safety guarantees
 
-```sh
-switch-inform-bridge --config config.toml check      # validate, print model mapping, no I/O
-switch-inform-bridge --config config.toml read-once  # one read of the switch, JSON to stdout (no secrets)
-switch-inform-bridge --config config.toml run        # the daemon (default)
-```
+The switch is a production device with a fragile web UI: consumer "Plus"
+switches accept a single web session, and some firmwares freeze or reboot on
+unexpected requests (for example replaying an expired session token). The
+bridge is built around this:
 
-## Running with Docker
+* **One POST per read, the login.** Nothing else is ever posted to the
+  switch.
+* **Allow-list of five requests**: `GET /`, `POST /homepage.html` (login),
+  `GET /iss/specific/port_settings.html`,
+  `GET /iss/specific/interface_stats.html`,
+  `GET /iss/specific/logout.html`. Every other method or path is refused by a
+  guard before reaching the network.
+* **Logout on every path**: after success, errors, timeouts and panics; a
+  cancelled read spawns its logout from `Drop`. The session token is never
+  reused after the logout. Each session has a hard 8 s deadline.
+* **At most one read per minute** (`poll.interval_secs` cannot go below 60),
+  with exponential back-off on failures, one session at a time. Informs to
+  the controller are served from a cache and never trigger a read.
+* **No write path**: the driver has no code able to change a setting.
+  Controller configuration, upgrades and reboots are logged and ignored.
+* **Secrets**: the password comes from a file or an environment variable,
+  never the command line; it is never logged and is zeroed on drop. The
+  device key lives only in the `0600` state file.
+* The bridge only talks to the configured inform URL (URLs suggested by the
+  controller are ignored) and sends no discovery broadcast.
 
-```sh
-docker build -t switch-inform-bridge .
-docker run -d --name switch-inform-bridge --restart unless-stopped \
-  --stop-timeout 30 \
-  -v "$PWD/config.toml:/config/config.toml:ro" \
-  -v "$PWD/switch_password:/run/secrets/switch_password:ro" \
-  -v switch-inform-bridge-data:/data \
-  switch-inform-bridge
-```
-
-With Compose:
-
-```yaml
-services:
-  switch-inform-bridge:
-    image: switch-inform-bridge
-    restart: unless-stopped
-    stop_grace_period: 30s
-    volumes:
-      - ./config.toml:/config/config.toml:ro
-      - ./switch_password:/run/secrets/switch_password:ro
-      - switch-inform-bridge-data:/data
-volumes:
-  switch-inform-bridge-data:
-```
-
-`switch_password` is a file readable only by you (mode `0600`) holding the
-web UI password, or a Docker/Compose secret. The image is distroless
-(`gcr.io/distroless/cc-debian12:nonroot`, about 45 MB), runs as a non-root user
-(uid/gid **65532**) and needs no capability. It must reach the switch (HTTP,
-port 80) and the controller (inform port, 8080 by default).
-
-* **State directory (`/data`).** It holds the device key received at
-  adoption; if it is lost, the device cannot reconnect after a restart until
-  it is forgotten in the controller. A **named volume** (as above) is
-  initialised from the image and already belongs to 65532. A **bind mount**
-  (e.g. a Synology shared folder) is not: create the directory and give it to
-  the bridge's user first:
-
-  ```sh
-  mkdir -p /volume1/docker/switch-inform-bridge/data
-  sudo chown 65532:65532 /volume1/docker/switch-inform-bridge/data
-  # then: -v /volume1/docker/switch-inform-bridge/data:/data
-  ```
-
-  The bridge checks at startup that it can write there and **refuses to
-  start** otherwise, with a message pointing to this `chown`.
-* **Stop timeout (30 s).** On `SIGTERM` the bridge lets a switch session in
-  progress finish and log out. The worst case (read hitting its 8 s deadline,
-  then the logout and its timeout) is about 17 s, more than Docker's default
-  10 s before `SIGKILL`: set `--stop-timeout 30` / `stop_grace_period: 30s`,
-  otherwise a stop during a read can leave the switch's web session open
-  until it times out on the switch.
-
-### Adoption
-
-1. Start the bridge. It informs the controller with the factory key; the
-   device appears as **pending adoption** (`USW Pro 8 PoE` for a GS810EMX).
-2. Click **Adopt** in the controller. The controller answers with the device
-   key; the bridge stores it in `state_file` and switches to AES-GCM.
-3. The device becomes **Online** with its ports, speeds and counters.
-
-Stopping the bridge (SIGTERM, or Ctrl-C during `read-once`) lets any switch
-session in progress finish and log out before exiting.
-
-## Rolling back
-
-1. In the controller: device -> settings -> **Remove (Forget)**.
-2. Stop and remove the container: `docker stop switch-inform-bridge && docker rm switch-inform-bridge`.
-3. Delete the state volume (`docker volume rm switch-inform-bridge-data`).
-
-Nothing has to be undone on the switch: the bridge never changes its
-configuration.
+Do not loosen these limits. While the bridge reads the switch (about 4.3 s
+per read on a GS810EMX, logout included), you cannot log in to its web UI,
+and if you are logged in, the bridge's read fails (it backs off and retries
+later). Do not run two tools that read the same switch.
 
 ## Known limitations
 
-* Read-only: port enable/disable, VLANs, names and PoE set in the controller
-  are not applied (they are logged). The controller may show settings that do
-  not exist on the switch.
-* **No client list per port.** The GS810EMX/EMx web UI has no MAC address
-  table page: none in the NETGEAR user manuals (GS810EMX, GS110EMX), none in
-  `py-netgear-plus`'s EMx pages, and the HOME page's "switch connections" is
-  only a count. So nothing is read into `mac_table`, and the controller keeps
-  showing the clients behind the switch **directly under the gateway port**
-  the switch is plugged into. The payload carries a per-port `mac_table` (the
-  shape UniFi switches use) for drivers that can read a forwarding table.
-  Optional workaround: declare stable wired clients in
-  `[[inform.static_clients]]` (see "Clients behind the switch"). That list is
+* **Read-only**: port enable/disable, VLANs, names and PoE set in the
+  controller are not applied (they are logged). The controller may show
+  settings that do not exist on the switch.
+* **No MAC address table on the EMx.** The GS810EMX/EMx web UI has no MAC
+  address table page: none in the NETGEAR user manuals (GS810EMX, GS110EMX),
+  none in `py-netgear-plus`'s EMx pages, and the HOME page's "switch
+  connections" is only a count. So nothing is read into `mac_table`, and the
+  controller shows the clients behind the switch **directly under the gateway
+  port** the switch is plugged into. The payload carries a per-port
+  `mac_table` for drivers that can read a forwarding table. Optional
+  workaround: declare stable wired clients in
+  [`static_clients`](#clients-behind-the-switch-static_clients); that list is
   declarative, never verified, and goes stale when a cable moves.
-* No LLDP read from the switch (the uplink neighbour is configured, see
-  "Topology"), no packet counters: only link, speed, duplex, bytes in/out and
-  CRC errors.
+* **Static uplink neighbour**: no LLDP read from the switch; the neighbour is
+  configured (see [Topology](#topology)) and goes stale if the cable moves.
+* **Uplink rate computed by the gateway**: on a site with a UniFi OS gateway
+  (which processes the traffic statistics), the controller does not take the
+  device's uplink byte counters from the inform; the uplink rate it shows is
+  the gateway's. Per-port rates always come from the bridge's counters.
+* Only link, speed, duplex, bytes in/out and CRC errors are read: no packet
+  counters, no PoE, no VLANs.
 * Uptime shown is the bridge's uptime, not the switch's (not exposed by the
   allow-listed pages). A switch reboot is visible as counters going back down.
 * The switch name, firmware version and serial are not read; the controller
   shows the configured hostname and the impersonated model.
-* Port layout cosmetics: see "Impersonated UniFi model".
+* Port layout cosmetics: see [Impersonated UniFi model](#impersonated-unifi-model).
 * The bridge is not a UniFi device: SSH, "locate", speed tests, reboot and
   firmware upgrade from the controller do nothing.
+
+## Troubleshooting and FAQ
+
+**The device never shows up as pending adoption.**
+Check `inform.url` (it must be reachable from the bridge's host, port 8080 by
+default) and the logs (`docker compose logs switch-inform-bridge`). The bridge
+sends no discovery broadcast, so the controller only learns about it through
+informs. Run `check` to validate the configuration without any I/O.
+
+**Reads fail with a login error or time out.**
+Someone (or something) is probably logged in to the switch's web UI: the
+switch accepts a single session. Log out, and make sure no other tool reads
+the same switch. The bridge backs off (up to `poll.max_backoff_secs`) and
+retries. `read-once` performs a single read and prints it as JSON (no
+secrets), which checks the credentials.
+
+**The device goes offline in the controller.**
+No read succeeded for `poll.stale_after_intervals` intervals: the bridge
+pauses its informs on purpose rather than reporting a frozen state. See the
+previous question.
+
+**The bridge refuses to start: `/data` is not writable.**
+A bind-mounted directory must belong to uid/gid 65532:
+`sudo chown 65532:65532 <dir>`. A named volume needs nothing.
+
+**The bridge refuses to start: the state file was issued for another MAC.**
+`inform.mac` changed after adoption. Follow the four steps in
+[Which MAC](#which-mac).
+
+**The controller reports an IP conflict.**
+`inform.ip` is the switch's IP but `inform.mac` is not the switch's MAC. Use
+the switch's own MAC ([Which MAC](#which-mac)).
+
+**The controller says an update is available.**
+It does whenever `inform.firmware` differs from the latest version it knows
+for the model. Upgrades are ignored; set `inform.firmware` to that version to
+hide the badge.
+
+**The link to the gateway comes and goes, or the gateway port is unknown.**
+Configure `[inform.uplink_neighbor]` with the gateway's MAC and port, and
+`port_mac` (see [Topology](#topology)).
+
+**Rates show 0 right after start.**
+Rates need two successful reads: they appear about two poll intervals after
+the start.
+
+**Can it change VLANs or disable a port?**
+No. This version is read-only by design; a write path would need its own
+design and review.
+
+**Can I try it without a switch?**
+Yes: `switch.fixtures_dir` runs the full stack against captured, anonymised
+pages (`crates/backend-netgear-plus/fixtures/gs810emx`), e.g. against a
+throwaway controller.
 
 ## Adding a driver
 
@@ -433,13 +648,45 @@ layout in `crates/backend-netgear-plus/src/lib.rs`.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 `switch.fixtures_dir` runs the full stack against the anonymised pages in
 `crates/backend-netgear-plus/fixtures/gs810emx` without any switch. Inform
 codec vectors and their independent generators are in `tests/vectors/`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch flow.
+
+## Versioning and releases
+
+The project follows [Semantic Versioning](https://semver.org/). The single
+source of the version is `[workspace.package] version` in `Cargo.toml`; the
+changes are listed in [CHANGELOG.md](CHANGELOG.md). While the version is
+`0.y.z`, a minor bump may change the configuration format.
+
+* Work happens on `feat/…` or `fix/…` branches, merged into **`develop`**
+  through pull requests with green CI.
+* **`main`** only moves through a release pull request `develop` -> `main`
+  (CI rejects any other source). A release PR bumps the version and dates its
+  `CHANGELOG.md` section.
+* On a push to `main` whose version has no tag yet, CI creates the annotated
+  tag `vX.Y.Z` and the GitHub Release (notes from `CHANGELOG.md`, static
+  binaries for `x86_64` and `aarch64` with SHA-256), and pushes the images. A
+  push to `main` without a version bump publishes nothing.
+
+Image tags on `ghcr.io/johandevl/switch-inform-bridge` (multi-arch
+`linux/amd64` + `linux/arm64`):
+
+| Tag | Moves | Built from |
+|---|---|---|
+| `X.Y.Z` (e.g. `0.1.0`) | never | a release |
+| `X.Y` (e.g. `0.1`) | to the latest patch of that line | `main` |
+| `latest` | to the latest release | `main` |
+| `main` | with each release | `main` |
+| `develop` | with each push to `develop` | `develop` (pre-release, for testing) |
+| `sha-<short>` | never | a `develop` commit |
+
+Pin a version (`:0.1.0` or `:0.1`) in production.
 
 ## Credits
 
@@ -457,6 +704,11 @@ codec vectors and their independent generators are in `tests/vectors/`.
   (protocol notes only, no code reused),
   [`ArmedGuy/unifiction`](https://github.com/ArmedGuy/unifiction).
 
+This project is **not affiliated with, endorsed by or sponsored by Ubiquiti
+Inc. or NETGEAR, Inc.** "UniFi" and "NETGEAR" are trademarks of their
+respective owners, used only to describe compatibility.
+
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE) © 2026 Johan Devlaminck. To report a vulnerability, see
+[SECURITY.md](SECURITY.md).

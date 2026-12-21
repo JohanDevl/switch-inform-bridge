@@ -1,0 +1,31 @@
+name: Switch model support
+description: Report a model that works, or ask for a new one.
+labels: [hardware]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never attach unredacted pages from your switch: they contain its MAC,
+        serial and IP. Replace them with documentation values.
+  - type: input
+    id: model
+    attributes:
+      label: Switch model and firmware
+      placeholder: "GS110EMX, firmware 1.0.2.8"
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request
+      options:
+        - It works (please mark it tested)
+        - It does not work with the netgear-plus driver
+        - A new switch family (new driver)
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Port layout, web UI pages you know of, `check` / `read-once` output (anonymised).
