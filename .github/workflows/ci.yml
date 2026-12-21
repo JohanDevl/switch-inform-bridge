@@ -13,7 +13,7 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: netcup-netgear-unifi-bridge
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,7 +28,7 @@ jobs:
         run: cargo test --workspace --locked
 
   docker:
-    runs-on: ubuntu-latest
+    runs-on: netcup-netgear-unifi-bridge
     needs: check
     steps:
       - uses: actions/checkout@v4
