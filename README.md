@@ -121,6 +121,11 @@ state_file = "/data/state.json"
 chassis_mac = "00:00:5e:00:53:fe"      # MAC of the upstream device, as shown in the controller
 port = 5                               # its port the switch is plugged into
 # port_id = "Port 5"                   # LLDP port ID, defaults to "Port <port>"
+
+# [[inform.static_clients]]            # optional, repeatable (see "Clients behind the switch")
+# mac = "00:00:5e:00:53:21"
+# port = 3
+# name = "nas"
 ```
 
 * **Password**: first line of `password_file` (e.g. a Docker secret), or the
@@ -161,8 +166,10 @@ caches the model per MAC):
 
 The state file records the MAC its key was issued for: if `inform.mac` no
 longer matches it, the bridge refuses to start and says so, instead of
-informing with a key the controller cannot use. (Files written by earlier
-versions have no MAC recorded and are not checked.)
+informing with a key the controller cannot use. A file written by an earlier
+version, adopted but without a MAC, gets the current `inform.mac` recorded at
+the first start (nothing else in it changes) and is checked from the next
+start on: upgrade **before** changing `inform.mac`, not at the same time.
 
 ### Topology
 
@@ -188,6 +195,55 @@ gateway's table: the link then **comes and goes**, and the device reports no
 `inform.mac` is the switch's real MAC; `chassis_mac` is the MAC the controller
 shows for the gateway (or upstream switch).
 
+The neighbour is **declared, not read**: if the switch's cable moves to
+another port of the gateway (or to another upstream device), the topology
+stays wrong until you update `[inform.uplink_neighbor]` and restart the
+bridge.
+
+### Clients behind the switch (`static_clients`)
+
+The GS810EMX/EMx web UI has **no MAC address table** (see "Known
+limitations"): the bridge cannot learn which device is plugged into which
+port, so by default the controller shows the clients behind the switch
+directly under the gateway port the switch is plugged into.
+
+As an option, you can **declare** the clients you know are plugged into a
+given port:
+
+```toml
+[[inform.static_clients]]
+mac = "00:00:5e:00:53:21"   # the client's MAC
+port = 3                    # switch port it is plugged into (1-based)
+name = "nas"                # optional, for you only: never sent to the controller
+
+[[inform.static_clients]]
+mac = "00:00:5e:00:53:22"   # e.g. a VM behind the same port
+port = 3
+```
+
+* This list is **declarative**: it is not a reading of the switch and the
+  bridge never verifies it. The only thing taken from the switch is the link
+  state of the port: a client is reported in that port's `mac_table` (and in
+  the device-level `mac_table`) **only while its port was up at the last
+  successful read**. When the port goes down, the client disappears from the
+  table at the next inform; before the first successful read nothing is
+  reported. The controller then keeps listing the client for a few minutes
+  (its own expiry: about 6 to 11 minutes in a Network 10.6 lab).
+* **Keep it up to date**: if you plug a device into another port, or remove
+  it, edit the list and restart the bridge. Otherwise the controller keeps
+  showing it behind the old port as long as that port has link.
+* Entries have the shape of a learnt entry on a UniFi switch (`mac`,
+  `port_idx`, `vlan` = 1, `age` = 0, `static` = false, `uptime`). The
+  controller attaches a client to the deepest device that reports it on a
+  non-uplink port.
+* Checked at start-up (the bridge refuses to start otherwise): a valid unicast
+  MAC (not 00:00:00:00:00:00, multicast or broadcast), not `inform.mac` nor
+  the uplink neighbour's `chassis_mac`, each MAC declared once, a port that
+  exists on the switch, never `uplink_port` (devices upstream of the switch
+  must not be placed behind it). Several clients may share a port.
+* Suited to stable wired clients (a PC, a NAS and the VMs/containers behind
+  it). A laptop that moves between Wi-Fi and a desk port is better left out.
+
 **Traffic.** The controller computes the rates it displays (`rx_bytes-r`,
 `tx_bytes-r` of each port and of the uplink) **itself, from the byte counters
 of consecutive informs**; the `*-r` values the bridge sends are overwritten.
@@ -196,9 +252,19 @@ counters would show 0 most of the time and a spike when they move (seen in a
 Network 10.6 lab: 0, 0, 0, then 3x the real rate). The bridge therefore
 reports byte counters that **ramp linearly over one read interval** from the
 previous read's values to the last read's values: their slope is the rate
-measured between two real reads, they never decrease, and they never exceed a
-value actually read (they lag one interval behind the switch). After a
-counter reset they jump to the new values without a ramp.
+measured between two real reads, and they never exceed a value actually read
+(they lag one interval behind the switch). Each direction (rx, tx) of each
+port is handled on its own:
+
+* a counter that goes **backwards** (switch reboot, counters cleared) is
+  reported as read, without a ramp, so that the controller sees the reset;
+* a counter whose growth over the interval **exceeds the link capacity**
+  (the switch rebooted and the counter already grew past its old value) has
+  no usable delta: the reported counter **holds** its last value for that
+  interval, then ramps again with the real slope from the next read. It then
+  stays below the switch's own counter by the unusable amount, so that the
+  controller never computes a spike;
+* the other direction keeps ramping normally in both cases.
 
 The bridge also sends `rx_bytes-r`/`tx_bytes-r`/`bytes-r` on every port row,
 and the uplink rate where Network 10.5+ reads it: `rx_rate`/`tx_rate` (bit/s)
@@ -300,14 +366,13 @@ configuration.
 * **No client list per port.** The GS810EMX/EMx web UI has no MAC address
   table page: none in the NETGEAR user manuals (GS810EMX, GS110EMX), none in
   `py-netgear-plus`'s EMx pages, and the HOME page's "switch connections" is
-  only a count. So `mac_table` stays empty and the controller keeps showing
-  the clients behind the switch **directly under the gateway port** the switch
-  is plugged into. The payload already carries a per-port `mac_table` (the
+  only a count. So nothing is read into `mac_table`, and the controller keeps
+  showing the clients behind the switch **directly under the gateway port**
+  the switch is plugged into. The payload carries a per-port `mac_table` (the
   shape UniFi switches use) for drivers that can read a forwarding table.
-  Possible workaround, not implemented: a static per-port list of client MACs
-  in the configuration. It would place stable wired clients (a PC, a NAS and
-  the VMs/containers behind it) correctly, but it is reported as a fact that
-  the bridge cannot verify, and goes stale when a cable moves.
+  Optional workaround: declare stable wired clients in
+  `[[inform.static_clients]]` (see "Clients behind the switch"). That list is
+  declarative, never verified, and goes stale when a cable moves.
 * No LLDP read from the switch (the uplink neighbour is configured, see
   "Topology"), no packet counters: only link, speed, duplex, bytes in/out and
   CRC errors.

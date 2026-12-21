@@ -55,6 +55,8 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let cfg = Config::load(&cli.config)?;
+    // Port-layout checks (static clients on existing ports); no I/O.
+    cfg.validate_hardware(&drivers::hardware(&cfg)?)?;
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::Check => check(&cfg),
         Cmd::ReadOnce => read_once(&cfg).await,
@@ -100,6 +102,17 @@ fn check(cfg: &Config) -> Result<()> {
         println!(
             "  port {:>2}: {:?} {} Mbit/s",
             p.index, p.media, p.max_speed_mbps
+        );
+    }
+    for c in &cfg.inform.static_clients {
+        println!(
+            "  static client {} on port {}{}",
+            c.mac,
+            c.port,
+            c.name
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default()
         );
     }
     Ok(())
@@ -204,6 +217,13 @@ async fn run(cfg: Config) -> Result<()> {
         lab_fixtures = cfg.switch.fixtures_dir.is_some(),
         "starting (read-only: controller configuration is never applied)"
     );
+    if !cfg.inform.static_clients.is_empty() {
+        info!(
+            count = cfg.inform.static_clients.len(),
+            "static clients configured: reported behind their port while it is up, \
+             never read from the switch (keep the list in sync when cables move)"
+        );
+    }
     let cache = SnapshotCache::new();
     let (tx, rx) = watch::channel(false);
     let policy = PollPolicy::new(cfg.poll_interval(), cfg.max_backoff());
@@ -224,6 +244,7 @@ async fn run(cfg: Config) -> Result<()> {
             inform_ip: String::new(),
             uplink_port: cfg.inform.uplink_port,
             uplink_neighbor: cfg.uplink_neighbor(),
+            static_clients: cfg.static_clients(),
         },
         hardware: hw,
         cache,

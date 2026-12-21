@@ -129,6 +129,15 @@ impl Agent {
                 AdoptionState::default()
             }
         };
+        // State files written before the MAC was recorded: record it now
+        // instead of waiting for the next state change, so that the start-up
+        // check (`issued_for_other_mac`) covers them from the next restart.
+        if state.record_missing_mac(self.identity.mac) {
+            match self.store.save(&state) {
+                Ok(()) => info!(mac = %self.identity.mac, "recorded the MAC of the adoption state"),
+                Err(e) => warn!(error = %e, "cannot record the MAC in the adoption state"),
+            }
+        }
         info!(
             model = self.identity.model.code,
             mac = %self.identity.mac,

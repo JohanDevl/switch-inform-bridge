@@ -65,10 +65,17 @@ pub struct Cached {
     pub read_at: Instant,
     /// Duration of the read that produced this snapshot.
     pub read_took: Duration,
-    /// Per port (aligned with `snapshot.ports`): the `(rx, tx)` byte counters
-    /// of the previous read, from which the reported counters ramp up to this
-    /// read's values. `None`: report this read's counters as they are.
-    pub ramp_from: Vec<Option<(u64, u64)>>,
+    /// Per port (aligned with `snapshot.ports`) and per direction `[rx, tx]`:
+    /// the counter reported at the previous read, from which the reported
+    /// counter ramps up to this read's. `None`: report this read's counter
+    /// (minus its offset) as it is.
+    pub ramp_from: Vec<[Option<u64>; 2]>,
+    /// Per port (aligned with `snapshot.ports`), `[rx, tx]`: amount subtracted
+    /// from the counters read before reporting them. It absorbs the intervals
+    /// whose delta is unusable (beyond the link capacity), so that the
+    /// reported counter holds its value instead of jumping. Reset to 0 when
+    /// the switch's counter goes backwards. Missing entries count as 0.
+    pub offsets: Vec<[u64; 2]>,
     /// Time between the previous read and this one: length of the ramp.
     pub ramp_span: Duration,
 }
@@ -82,25 +89,37 @@ impl Cached {
     /// most of the time and a spike when they move. Instead the reported
     /// counters ramp linearly, over one read interval, from the previous
     /// read's values to this read's values: their slope is the measured rate,
-    /// they never decrease and never exceed a value actually read (they lag
-    /// one interval behind the switch). Without a usable previous read they
-    /// stay at this read's values.
+    /// and they never exceed a value actually read (they lag one interval
+    /// behind the switch). Each direction is handled on its own:
+    /// * a direction whose delta is unusable (beyond the link capacity: the
+    ///   switch rebooted and its counter already grew past the old value)
+    ///   **holds** its last reported value for the interval instead of
+    ///   jumping, which the controller would turn into a spike;
+    /// * a direction whose counter went backwards (reboot, counters cleared)
+    ///   is reported as read, so that the controller sees the reset;
+    /// * the other direction keeps ramping normally in both cases.
     pub fn counters_at(&self, i: usize, now: Instant) -> (u64, u64) {
         let Some(p) = self.snapshot.ports.get(i) else {
             return (0, 0);
         };
-        let cur = (p.rx_bytes, p.tx_bytes);
-        let Some(Some(from)) = self.ramp_from.get(i).copied() else {
-            return cur;
+        let off = self.offsets.get(i).copied().unwrap_or([0, 0]);
+        let cur = [
+            p.rx_bytes.saturating_sub(off[0]),
+            p.tx_bytes.saturating_sub(off[1]),
+        ];
+        let from = self.ramp_from.get(i).copied().unwrap_or([None, None]);
+        let f = if self.ramp_span.is_zero() {
+            1.0
+        } else {
+            (now.saturating_duration_since(self.read_at).as_secs_f64()
+                / self.ramp_span.as_secs_f64())
+            .min(1.0)
         };
-        if self.ramp_span.is_zero() {
-            return cur;
-        }
-        let f = (now.saturating_duration_since(self.read_at).as_secs_f64()
-            / self.ramp_span.as_secs_f64())
-        .min(1.0);
-        let lerp = |a: u64, b: u64| a + ((b - a) as f64 * f) as u64;
-        (lerp(from.0, cur.0), lerp(from.1, cur.1))
+        let at = |d: usize| match from[d] {
+            Some(a) if a <= cur[d] => a + ((cur[d] - a) as f64 * f) as u64,
+            _ => cur[d],
+        };
+        (at(0), at(1))
     }
 }
 
@@ -163,31 +182,36 @@ impl SnapshotCache {
             Some(prev) => compute_rates(&prev.snapshot, &snap),
             None => vec![PortRates::default(); snap.ports.len()],
         };
-        // Ramp only where the interval gave a usable rate: after a counter
-        // reset the counters jump (the controller sees the reset), and a port
-        // without traffic has nothing to ramp.
-        let (ramp_from, ramp_span) = match &g.last {
+        // Per port and per direction, see `ramp_step`.
+        let (ramp_from, offsets, ramp_span) = match &g.last {
             Some(prev) => {
                 let span = snap
                     .taken_at
                     .duration_since(prev.snapshot.taken_at)
                     .unwrap_or_default();
-                let from = snap
+                let (from, offsets) = snap
                     .ports
                     .iter()
                     .zip(&rates)
                     .map(|(p, r)| {
-                        let old = prev.snapshot.ports.iter().find(|o| o.index == p.index)?;
-                        let usable =
-                            |new: u64, old: u64, rate: f64| new == old || (new > old && rate > 0.0);
-                        (usable(p.rx_bytes, old.rx_bytes, r.rx_bps)
-                            && usable(p.tx_bytes, old.tx_bytes, r.tx_bps))
-                        .then_some((old.rx_bytes, old.tx_bytes))
+                        let Some(oi) = prev.snapshot.ports.iter().position(|o| o.index == p.index)
+                        else {
+                            return ([None, None], [0, 0]);
+                        };
+                        let old = &prev.snapshot.ports[oi];
+                        let old_off = prev.offsets.get(oi).copied().unwrap_or([0, 0]);
+                        let rx = ramp_step(p.rx_bytes, old.rx_bytes, old_off[0], r.rx_bps);
+                        let tx = ramp_step(p.tx_bytes, old.tx_bytes, old_off[1], r.tx_bps);
+                        ([rx.0, tx.0], [rx.1, tx.1])
                     })
-                    .collect();
-                (from, span)
+                    .unzip();
+                (from, offsets, span)
             }
-            None => (vec![None; snap.ports.len()], Duration::ZERO),
+            None => (
+                vec![[None, None]; snap.ports.len()],
+                vec![[0, 0]; snap.ports.len()],
+                Duration::ZERO,
+            ),
         };
         g.last = Some(Cached {
             snapshot: snap,
@@ -195,6 +219,7 @@ impl SnapshotCache {
             read_at: Instant::now(),
             read_took: took,
             ramp_from,
+            offsets,
             ramp_span,
         });
         g.consecutive_failures = 0;
@@ -206,6 +231,31 @@ impl SnapshotCache {
         g.consecutive_failures = g.consecutive_failures.saturating_add(1);
         g.last_error = Some(err.to_string());
         g.consecutive_failures
+    }
+}
+
+/// One direction of one port between two reads: where its reported counter
+/// ramps from, and the offset to subtract from now on.
+///
+/// * counter went backwards (reboot, cleared): no ramp, offset 0, the reset
+///   is reported as read; if an earlier offset makes the new value still
+///   higher than what was reported, hold instead (no decrease to show, and
+///   no spike);
+/// * unchanged, or a usable rate: ramp from the previous reported value;
+/// * grown with no usable rate (beyond the link capacity): hold the previous
+///   reported value by moving the offset, instead of a spike.
+fn ramp_step(new: u64, old: u64, old_offset: u64, rate: f64) -> (Option<u64>, u64) {
+    let prev_reported = old.saturating_sub(old_offset);
+    if new < old {
+        if new < prev_reported {
+            (None, 0)
+        } else {
+            (Some(prev_reported), new - prev_reported)
+        }
+    } else if new == old || rate > 0.0 {
+        (Some(prev_reported), old_offset)
+    } else {
+        (Some(prev_reported), old_offset + (new - old))
     }
 }
 
@@ -513,6 +563,88 @@ mod tests {
         // The next interval ramps normally from the post-reboot values.
         cache.store(snap(6_500, 3), Duration::ZERO).await;
         assert_eq!(reported(&cache, 30).await, (3_500, 7_000));
+    }
+
+    fn snap_rx_tx(rx: u64, tx: u64, minute: u64, mbps: u32) -> SwitchSnapshot {
+        let mut s = at_speed(snap(0, minute), mbps);
+        s.ports[0].rx_bytes = rx;
+        s.ports[0].tx_bytes = tx;
+        s
+    }
+
+    #[tokio::test]
+    async fn a_delta_beyond_the_link_capacity_holds_instead_of_jumping() {
+        let cache = SnapshotCache::new();
+        // 1 Gbit/s link: at most ~7.9 GB per minute.
+        cache
+            .store(snap_rx_tx(1_000, 2_000, 1, 1000), Duration::ZERO)
+            .await;
+        cache
+            .store(snap_rx_tx(7_000, 14_000, 2, 1000), Duration::ZERO)
+            .await;
+        assert_eq!(reported(&cache, 60).await, (7_000, 14_000));
+        // Reboot, then more traffic than the old counter within one minute:
+        // rx grew by 9 GB, impossible at 1 Gbit/s. tx is normal (+6000).
+        cache
+            .store(
+                snap_rx_tx(7_000 + 9_000_000_000, 20_000, 3, 1000),
+                Duration::ZERO,
+            )
+            .await;
+        // rx holds its last reported value over the whole interval; tx ramps.
+        assert_eq!(reported(&cache, 0).await, (7_000, 14_000));
+        assert_eq!(reported(&cache, 30).await, (7_000, 17_000));
+        assert_eq!(reported(&cache, 60).await, (7_000, 20_000));
+        // The next interval ramps rx from the held value with the real slope
+        // (+6000 B over 60 s): never a 9 GB jump.
+        cache
+            .store(
+                snap_rx_tx(7_000 + 9_000_000_000 + 6_000, 26_000, 4, 1000),
+                Duration::ZERO,
+            )
+            .await;
+        assert_eq!(reported(&cache, 0).await, (7_000, 20_000));
+        assert_eq!(reported(&cache, 30).await, (10_000, 23_000));
+        assert_eq!(reported(&cache, 60).await, (13_000, 26_000));
+        // A later reset below the reported value is shown as a reset and
+        // clears the offset.
+        cache
+            .store(snap_rx_tx(500, 300, 5, 1000), Duration::ZERO)
+            .await;
+        assert_eq!(reported(&cache, 30).await, (500, 300));
+        cache
+            .store(snap_rx_tx(6_500, 6_300, 6, 1000), Duration::ZERO)
+            .await;
+        assert_eq!(reported(&cache, 30).await, (3_500, 3_300));
+    }
+
+    #[tokio::test]
+    async fn a_reset_in_one_direction_does_not_stop_the_other_from_ramping() {
+        let cache = SnapshotCache::new();
+        cache
+            .store(snap_rx_tx(9_000, 1_000, 1, 1000), Duration::ZERO)
+            .await;
+        // rx counter went backwards; tx grew by 6000 in 60 s.
+        cache
+            .store(snap_rx_tx(100, 7_000, 2, 1000), Duration::ZERO)
+            .await;
+        // rx: the reset is reported as read. tx: steady ramp, no jump.
+        assert_eq!(reported(&cache, 0).await, (100, 1_000));
+        assert_eq!(reported(&cache, 30).await, (100, 4_000));
+        assert_eq!(reported(&cache, 60).await, (100, 7_000));
+    }
+
+    #[test]
+    fn ramp_step_cases() {
+        // Reset below the reported value: reported as read.
+        assert_eq!(ramp_step(5, 10, 3, 0.0), (None, 0));
+        // Reset still above the reported value (offset in force): hold.
+        assert_eq!(ramp_step(8, 10, 3, 0.0), (Some(7), 1));
+        // Unchanged or usable rate: ramp from the previous reported value.
+        assert_eq!(ramp_step(10, 10, 3, 0.0), (Some(7), 3));
+        assert_eq!(ramp_step(20, 10, 3, 1.0), (Some(7), 3));
+        // Unusable delta: hold (the offset absorbs it).
+        assert_eq!(ramp_step(20, 10, 3, 0.0), (Some(7), 13));
     }
 
     #[tokio::test]

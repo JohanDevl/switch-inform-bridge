@@ -23,6 +23,11 @@ impl Mac {
     pub fn is_locally_administered(&self) -> bool {
         self.0[0] & 0x02 != 0
     }
+    /// True for group addresses (multicast bit set), broadcast included:
+    /// never the address of a single device.
+    pub fn is_multicast(&self) -> bool {
+        self.0[0] & 0x01 != 0
+    }
 }
 
 impl fmt::Display for Mac {
@@ -87,6 +92,10 @@ mod tests {
         assert_eq!("0200-00aa-bb01".parse::<Mac>().unwrap(), m);
         assert_eq!(m.compact(), "020000aabb01");
         assert!(m.is_locally_administered());
+        assert!(!m.is_multicast());
+        assert!("ff:ff:ff:ff:ff:ff".parse::<Mac>().unwrap().is_multicast());
+        assert!("01:00:5e:00:00:01".parse::<Mac>().unwrap().is_multicast());
+        assert!("33:33:00:00:00:01".parse::<Mac>().unwrap().is_multicast());
         assert!("02:00:00".parse::<Mac>().is_err());
         assert!("zz:00:00:00:00:00".parse::<Mac>().is_err());
     }

@@ -28,7 +28,22 @@ pub struct DeviceIdentity {
     /// Device on the other end of the uplink cable, if configured. Reported
     /// as an LLDP neighbour so the controller can draw the link to it.
     pub uplink_neighbor: Option<UplinkNeighbor>,
+    /// Clients declared in the configuration as plugged into a given port.
+    /// Reported in `mac_table` only while that port has link.
+    pub static_clients: Vec<StaticClient>,
 }
+
+/// A client the configuration declares behind a port, for backends that
+/// cannot read a forwarding table. Declarative: the switch never confirms it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticClient {
+    pub mac: Mac,
+    /// 1-based port the client is plugged into (never the uplink port).
+    pub port: u16,
+}
+
+/// VLAN reported for declared clients: the default (untagged) VLAN.
+pub const STATIC_CLIENT_VLAN: u16 = 1;
 
 /// Upstream neighbour of the uplink port, as a UniFi switch would learn it
 /// through LLDP. Non-UniFi switches handled by a backend usually cannot report
@@ -76,9 +91,8 @@ pub fn build(
         .unwrap_or(bridge_uptime_s)
         .max(1);
     let now_mono = Instant::now();
-    let macs: &[MacEntry] = cached
-        .map(|c| c.snapshot.mac_table.as_slice())
-        .unwrap_or(&[]);
+    let macs = effective_mac_table(id, cached);
+    let macs = macs.as_slice();
     let port_table: Vec<Value> = hw
         .ports
         .iter()
@@ -274,6 +288,28 @@ pub fn build(
     status
 }
 
+/// Forwarding table to report: what the backend read, plus each declared
+/// client whose port was up at the last successful read (and that the
+/// backend did not already report). Before any read, nothing is reported.
+fn effective_mac_table(id: &DeviceIdentity, cached: Option<&Cached>) -> Vec<MacEntry> {
+    let Some(c) = cached else {
+        return Vec::new();
+    };
+    let mut out = c.snapshot.mac_table.clone();
+    let port_up = |idx: u16| c.snapshot.ports.iter().any(|p| p.index == idx && p.up);
+    for s in &id.static_clients {
+        if s.port == id.uplink_port || !port_up(s.port) || out.iter().any(|m| m.mac == s.mac) {
+            continue;
+        }
+        out.push(MacEntry {
+            mac: s.mac,
+            port: s.port,
+            vlan: STATIC_CLIENT_VLAN,
+        });
+    }
+    out
+}
+
 /// One learnt address. The switch reports no per-entry age or uptime, so the
 /// device uptime stands in: entries with a missing or tiny `uptime` are known
 /// to confuse the controller (unifi-stubd protocol notes).
@@ -322,7 +358,129 @@ mod tests {
             inform_ip: "192.0.2.1".into(),
             uplink_port: 1,
             uplink_neighbor: None,
+            static_clients: vec![],
         }
+    }
+
+    fn sc(mac: &str, port: u16) -> StaticClient {
+        StaticClient {
+            mac: mac.parse().unwrap(),
+            port,
+        }
+    }
+
+    fn with_static_clients() -> DeviceIdentity {
+        DeviceIdentity {
+            static_clients: vec![
+                sc("02:00:00:00:20:01", 3),
+                sc("02:00:00:00:20:02", 3),
+                sc("02:00:00:00:20:03", 4),
+            ],
+            ..id()
+        }
+    }
+
+    fn port_macs(v: &Value, idx: usize) -> Vec<String> {
+        v["port_table"][idx]["mac_table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["mac"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn static_clients_are_reported_only_while_their_port_is_up() {
+        let ident = with_static_clients();
+        // Port 3 up, port 4 down.
+        let c = cached(vec![port(1, true), port(3, true), port(4, false)], vec![]);
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 100);
+        assert_eq!(port_macs(&v, 2), ["02:00:00:00:20:01", "02:00:00:00:20:02"]);
+        assert_eq!(v["port_table"][2]["mac_table_count"], 2);
+        assert!(port_macs(&v, 3).is_empty(), "port 4 is down");
+        assert_eq!(v["port_table"][3]["mac_table_count"], 0);
+        let root: Vec<&str> = v["mac_table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["mac"].as_str().unwrap())
+            .collect();
+        assert_eq!(root, ["02:00:00:00:20:01", "02:00:00:00:20:02"]);
+
+        // Port 3 goes down, port 4 comes up: the table follows the last read.
+        let c = cached(vec![port(1, true), port(3, false), port(4, true)], vec![]);
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 100);
+        assert!(port_macs(&v, 2).is_empty());
+        assert_eq!(port_macs(&v, 3), ["02:00:00:00:20:03"]);
+        assert_eq!(v["mac_table"].as_array().unwrap().len(), 1);
+
+        // A port missing from the read counts as down.
+        let c = cached(vec![port(1, true)], vec![]);
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 100);
+        assert_eq!(v["mac_table"], json!([]));
+    }
+
+    #[test]
+    fn no_static_client_before_the_first_successful_read() {
+        let v = build(&with_static_clients(), &hw(), &adopted(), None, 5);
+        assert_eq!(v["mac_table"], json!([]));
+        assert!(v["port_table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["mac_table"] == json!([]) && p["mac_table_count"] == 0));
+    }
+
+    #[test]
+    fn static_client_entries_have_the_learnt_entry_shape() {
+        // Same keys and types as a UniFi switch's learnt entry (unifi-stubd
+        // `mac_table` rows), in the port row and at the root.
+        let ident = DeviceIdentity {
+            static_clients: vec![sc("02:00:00:00:20:01", 3)],
+            ..id()
+        };
+        let c = cached(vec![port(1, true), port(3, true)], vec![]);
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 4242);
+        let expected = json!({
+            "mac": "02:00:00:00:20:01",
+            "port_idx": 3,
+            "vlan": 1,
+            "age": 0,
+            "static": false,
+            "uptime": 4242,
+        });
+        assert_eq!(v["port_table"][2]["mac_table"], json!([expected.clone()]));
+        assert_eq!(v["mac_table"], json!([expected]));
+        assert_eq!(v["port_table"][2]["port_idx"], 3);
+        assert_eq!(v["port_table"][2]["is_uplink"], false);
+    }
+
+    #[test]
+    fn static_clients_never_duplicate_a_read_entry_nor_land_on_the_uplink() {
+        let ident = DeviceIdentity {
+            static_clients: vec![
+                // Already read by the backend (on another port): the read wins.
+                sc("02:00:00:00:20:01", 3),
+                // On the uplink port: refused by the configuration, ignored here too.
+                sc("02:00:00:00:20:09", 1),
+            ],
+            ..id()
+        };
+        let read = MacEntry {
+            mac: "02:00:00:00:20:01".parse().unwrap(),
+            port: 2,
+            vlan: 10,
+        };
+        let c = cached(
+            vec![port(1, true), port(2, true), port(3, true)],
+            vec![read],
+        );
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 100);
+        assert_eq!(v["mac_table"].as_array().unwrap().len(), 1);
+        assert_eq!(v["mac_table"][0]["port_idx"], 2);
+        assert_eq!(v["mac_table"][0]["vlan"], 10);
+        assert!(port_macs(&v, 0).is_empty());
+        assert!(port_macs(&v, 2).is_empty());
     }
 
     fn port(index: u16, up: bool) -> PortState {
@@ -351,6 +509,7 @@ mod tests {
             read_at: Instant::now(),
             read_took: Duration::from_secs(1),
             ramp_from: vec![],
+            offsets: vec![],
             ramp_span: Duration::ZERO,
         }
     }
@@ -573,6 +732,7 @@ mod tests {
             read_at: Instant::now(),
             read_took: Duration::from_secs(3),
             ramp_from: vec![],
+            offsets: vec![],
             ramp_span: Duration::ZERO,
         };
         let st = AdoptionState {

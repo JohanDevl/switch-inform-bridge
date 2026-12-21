@@ -149,6 +149,7 @@ fn agent(
             inform_ip: "127.0.0.1".into(),
             uplink_port: 1,
             uplink_neighbor: None,
+            static_clients: vec![],
         },
         hardware: backend.hardware(),
         cache,
@@ -235,6 +236,54 @@ async fn the_agent_records_the_mac_its_key_was_issued_for() {
     assert!(st.adopted);
     assert_eq!(st.mac, Some(a.identity.mac));
     assert_eq!(st.issued_for_other_mac(a.identity.mac), None);
+}
+
+#[tokio::test]
+async fn a_legacy_state_without_mac_gets_it_at_start_up() {
+    // State written before the `mac` field existed, already adopted. No
+    // inform goes out (stale cache): only the start-up records the MAC.
+    let backend = CountingBackend {
+        reads: AtomicU32::new(0),
+        writes: AtomicU32::new(0),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"authkey":"{DEVICE_KEY}","use_aes_gcm":true,"cfgversion":"x","adopted":true}}"#
+        ),
+    )
+    .unwrap();
+    let store = StateStore::new(&path);
+    assert_eq!(store.load().unwrap().mac, None);
+    let a = Arc::new(agent(
+        "http://127.0.0.1:9/inform".into(),
+        &backend,
+        SnapshotCache::new(),
+        &dir,
+        Duration::ZERO,
+    ));
+    let (tx, rx) = watch::channel(false);
+    let h = tokio::spawn(a.clone().run(rx));
+    for _ in 0..200 {
+        if store.load().unwrap().mac.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tx.send(true).unwrap();
+    h.await.unwrap();
+    let st = store.load().unwrap();
+    assert_eq!(st.mac, Some(a.identity.mac));
+    // Nothing else changed: same key, cipher and cfgversion.
+    assert!(st.adopted);
+    assert_eq!(st.cipher, Cipher::Gcm);
+    assert_eq!(st.cfgversion, "x");
+    assert_eq!(
+        st.issued_for_other_mac("02:00:00:00:00:09".parse().unwrap()),
+        Some(a.identity.mac)
+    );
 }
 
 #[tokio::test]
