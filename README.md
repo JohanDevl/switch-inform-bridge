@@ -61,13 +61,48 @@ bridge leaves the switch exactly as it was.
 ```mermaid
 flowchart LR
     SW["NETGEAR switch<br/>web UI (HTTP)"]
-    BR["switch-inform-bridge<br/>cache + adoption state"]
+    subgraph BR["switch-inform-bridge"]
+        direction LR
+        DRV["driver<br/>backend-netgear-plus"]
+        POLL["poller + cache<br/>last snapshot"]
+        AG["inform agent<br/>crates/core"]
+        ST[("state_file<br/>device key, 0600")]
+    end
     UC["UniFi Network<br/>controller"]
 
-    BR -- "1 read / min:<br/>login, 2 pages, logout" --> SW
-    SW -. "HTML pages" .-> BR
-    BR -- "inform every ~10 s<br/>(AES-CBC / AES-GCM)" --> UC
-    UC -. "setparam / noop / upgrade<br/>(logged, never applied)" .-> BR
+    SW -- "HTML pages: 1 session<br/>at most once a minute" --> DRV
+    DRV -- "snapshot" --> POLL
+    POLL -- "last snapshot (an inform<br/>never triggers a read)" --> AG
+    AG <--> ST
+    AG -- "inform every ~10 s<br/>(AES-CBC / AES-GCM)" --> UC
+    UC -. "replies: logged,<br/>never applied to the switch" .-> AG
+```
+
+Two independent loops share the cache: the poller reads the switch, the
+agent informs the controller. A controller reply never reaches the switch.
+
+```mermaid
+sequenceDiagram
+    participant SW as NETGEAR switch
+    participant P as Poller + cache
+    participant A as Inform agent
+    participant UC as UniFi controller
+
+    loop every poll.interval_secs (min 60 s), back-off on failure
+        P->>SW: GET / · POST login · GET 2 pages · GET logout
+        SW-->>P: HTML pages
+        Note over P: parse, store snapshot
+    end
+    loop every ~10 s (or the interval of the controller's noop, 5-300 s)
+        alt no good read for stale_after_intervals
+            Note over A: informs paused: device shows offline
+        else cache fresh
+            A->>P: last snapshot
+            A->>UC: inform (status built from the cache)
+            UC-->>A: noop, or setparam / upgrade / cmd...
+            Note over A: setparam: keys and cfgversion kept,<br/>config logged, NOT applied.<br/>After a command: re-inform after 3 s
+        end
+    end
 ```
 
 * **Inform side** (`crates/core`): TNBU framing, AES-128-CBC and AES-128-GCM,
@@ -77,15 +112,12 @@ flowchart LR
   The bridge only ever posts to the configured inform URL: URLs suggested by
   the controller are ignored. It sends **no discovery broadcast**: you adopt it
   by pointing it at your controller.
-* **Switch side** (`crates/backend-netgear-plus`): one read is
-  `GET /` (login page, random `rand`) -> `POST /homepage.html`
-  (`md5(merge(password, rand))`) -> `GET /iss/specific/port_settings.html` ->
-  `GET /iss/specific/interface_stats.html` -> `GET /iss/specific/logout.html`.
-  See [Safety guarantees](#safety-guarantees).
-* **Cache** (`crates/core/src/poller.rs`): a single task reads the switch at
-  the configured interval (minimum 60 s, exponential back-off up to 15 min on
-  failures) and keeps the last snapshot. Informs are answered from this cache
-  and never trigger a read. If no read has succeeded for
+* **Switch side** (`crates/backend-netgear-plus`): one session of five
+  allow-listed requests, the login being `md5(merge(password, rand))`; the
+  full sequence is in [Safety guarantees](#safety-guarantees).
+* **Cache** (`crates/core/src/poller.rs`): a single task reads the switch
+  (exponential back-off on failures, up to `poll.max_backoff_secs`, 15 min by
+  default) and keeps the last snapshot. If no read has succeeded for
   `poll.stale_after_intervals` intervals (default 5, i.e. 5 minutes), the
   bridge **stops informing** until a read succeeds again: the controller shows
   the device offline rather than a frozen state (ports up, counters stuck).
@@ -265,6 +297,32 @@ switch-inform-bridge --config config.toml run        # the daemon (default)
    key; the bridge stores it in `state_file` and switches to AES-GCM.
 3. The device becomes **Online** with its ports, speeds and counters.
 
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Startup
+    Startup --> Refused : state_file adopted under another MAC
+    Refused --> [*] : exits with an error
+    Startup --> Pending : no state_file, or not adopted
+    Startup --> Adopted : state_file adopted for inform.mac
+    Pending --> Pending : inform with the factory key (AES-CBC)
+    Pending --> Adopted : Adopt, then setparam with the device key
+    Adopted --> Adopted : noop, or setparam (logged, not applied)
+    Adopted --> Pending : setdefault (device forgotten)
+
+    Pending : Pending adoption
+    Pending : factory key, AES-CBC
+    Adopted : Online
+    Adopted : device key in state_file, usually AES-GCM
+    Refused : Refuses to start
+    Refused : see Which MAC
+```
+
+The key, the cipher (`use_aes_gcm`) and the MAC they were issued for are saved
+to `state_file` as soon as they arrive, so a restart goes straight back to
+**Online**. After any command (`setparam`, `upgrade`, `cmd`...) the bridge
+informs again after 3 s instead of waiting for the next interval.
+
 Stopping the bridge (SIGTERM, or Ctrl-C during `read-once`) lets any switch
 session in progress finish and log out before exiting.
 
@@ -346,6 +404,21 @@ name = "nas"
 
 ### Which MAC
 
+```mermaid
+flowchart TD
+    Q{"Is inform.ip the<br/>switch's own IP?"}
+    M{"inform.mac"}
+    OK["one device: no IP conflict,<br/>gateway port found from that MAC"]
+    CONFLICT["IP conflict between the device<br/>and the switch seen as a client"]
+    LAA["a locally administered MAC<br/>e.g. 02:00:00:00:00:01"]
+    SAFE["cannot collide with a real device"]
+
+    Q -- "yes (usual case)" --> M
+    M -- "the switch's own MAC<br/>(label or web UI)" --> OK
+    M -. "any other MAC" .-> CONFLICT
+    Q -- "no, or a lab" --> LAA --> SAFE
+```
+
 **Recommended when the bridge represents the switch itself** (the usual case,
 `ip` = the switch's IP): set `inform.mac` to **the switch's own MAC** (on its
 label, or in its web UI). The gateway already sees that MAC on the port the
@@ -382,7 +455,26 @@ start on: upgrade **before** changing `inform.mac`, not at the same time.
 A UniFi switch tells the controller which device it hangs off through LLDP.
 The NETGEAR switch's web UI exposes no LLDP neighbours, so the bridge reports
 the one you configure in `[inform.uplink_neighbor]`, on `uplink_port`, the way
-a UniFi switch does:
+a UniFi switch does. With the [example configuration](#configuration):
+
+```mermaid
+flowchart LR
+    subgraph GW["Gateway = uplink_neighbor<br/>chassis_mac 00:00:5e:00:53:fe"]
+        G5["port 5<br/>port_mac 00:00:5e:00:53:05"]
+    end
+    subgraph SW["NETGEAR switch = inform.mac"]
+        S1["port 1<br/>uplink_port"]
+        S3["port 3"]
+    end
+    NAS["nas 00:00:5e:00:53:21<br/>static_clients"]
+
+    G5 === |"port 1 reports: lldp_table,<br/>last_uplink, mac_table entry<br/>for chassis_mac"| S1
+    S3 === |"port 3 reports: mac_table<br/>entry for the client"| NAS
+```
+
+The controller then draws gateway (port 5) -> switch -> `nas`. Each port
+reports its entries only while it has link. What the bridge sends on the
+uplink port:
 
 * `lldp_table`: `chassis_id` = `chassis_mac`, `port_id` = `port_mac` (or
   `Port <port>`), `local_port_idx` = `uplink_port`;
@@ -483,21 +575,42 @@ lab: 0, 0, 0, then 3x the real rate). The bridge therefore reports byte
 counters that **ramp linearly over one read interval** from the previous
 read's values to the last read's values: their slope is the rate measured
 between two real reads, and they never exceed a value actually read (they lag
-one interval behind the switch). Each direction (rx, tx) of each port is
-handled on its own:
+one interval behind the switch). For example, with the default 60 s interval:
 
-* a counter that goes **backwards** (switch reboot, counters cleared) is
-  reported as read, without a ramp, so that the controller sees the reset.
-  If an earlier hold left the reported counter below the switch's, so that
-  the new value is still above what was last reported, it **holds** instead
-  (there is no decrease to show, and no spike);
-* a counter whose growth over the interval **exceeds the link capacity**
-  (the switch rebooted and the counter already grew past its old value) has
-  no usable delta: the reported counter **holds** its last value for that
-  interval, then ramps again with the real slope from the next read. It then
-  stays below the switch's own counter by the unusable amount, so that the
-  controller never computes a spike;
-* the other direction keeps ramping normally in both cases.
+```mermaid
+sequenceDiagram
+    participant SW as Switch (rx bytes of a port)
+    participant B as Bridge
+    participant UC as Controller
+
+    SW->>B: read n-1: 1000 MB
+    SW->>B: read n, 60 s later: 1600 MB
+    loop informs every 10 s until read n+1
+        B->>UC: 1000, 1100, 1200 ... 1600 MB
+    end
+    Note over UC: steady 10 MB/s instead of<br/>0, 0, 0 ... then a spike
+    SW->>B: read n+1: ramps from 1600 MB to the new value
+```
+
+Each direction (rx, tx) of each port is handled on its own at every read:
+
+```mermaid
+flowchart TD
+    R["new read of one counter"] --> B{"lower than at<br/>the previous read?"}
+    B -- "yes (reboot,<br/>counters cleared)" --> B2{"still above the<br/>last reported value?"}
+    B2 -- no --> RESET["report it as read:<br/>the controller sees the reset"]
+    B2 -- yes --> HOLD
+    B -- no --> C{"growth beyond<br/>the link capacity?"}
+    C -- "yes (rebooted, already<br/>past its old value)" --> HOLD["hold the last reported value<br/>for this interval"]
+    C -- no --> RAMP["ramp to it over<br/>one read interval"]
+```
+
+* **Hold**: the interval has no usable delta. The reported counter then stays
+  below the switch's own counter by that amount and ramps again with the real
+  slope from the next read, so the controller never computes a spike (and,
+  after a reset that is still above what was reported, there is no decrease to
+  show).
+* The other direction of the same port keeps ramping normally.
 
 The bridge also sends `rx_bytes-r`/`tx_bytes-r`/`bytes-r` on every port row,
 and the uplink rate where Network 10.5+ reads it: `rx_rate`/`tx_rate` (bit/s)
@@ -512,18 +625,34 @@ previous read), then change once per read.
 The switch is a production device with a fragile web UI: consumer "Plus"
 switches accept a single web session, and some firmwares freeze or reboot on
 unexpected requests (for example replaying an expired session token). The
-bridge is built around this:
+bridge is built around this. One read is exactly this session:
+
+```mermaid
+sequenceDiagram
+    participant P as Poller
+    participant D as Driver session
+    participant SW as Switch web UI
+
+    P->>D: read() (one session at a time)
+    D->>SW: GET / (login page: rand, model)
+    Note over D: model on the page is not switch.model:<br/>stop here, no login
+    D->>SW: POST /homepage.html (login, the only POST)
+    SW-->>D: session token, kept in memory only
+    D->>SW: GET /iss/specific/port_settings.html
+    D->>SW: GET /iss/specific/interface_stats.html
+    D->>SW: GET /iss/specific/logout.html
+    Note over D,SW: once logged in, the logout is sent on every path:<br/>success, error, timeout, panic, cancelled read
+    D-->>P: snapshot or error
+```
 
 * **One POST per read, the login.** Nothing else is ever posted to the
-  switch.
-* **Allow-list of five requests**: `GET /`, `POST /homepage.html` (login),
-  `GET /iss/specific/port_settings.html`,
-  `GET /iss/specific/interface_stats.html`,
-  `GET /iss/specific/logout.html`. Every other method or path is refused by a
-  guard before reaching the network.
+  switch; a second POST is refused.
+* **Allow-list of these five requests**: every other method or path is
+  refused by a guard before reaching the network.
 * **Logout on every path**: after success, errors, timeouts and panics; a
-  cancelled read spawns its logout from `Drop`. The session token is never
-  reused after the logout. Each session has a hard 8 s deadline.
+  cancelled read spawns its logout from `Drop`, and `SIGTERM` waits for the
+  session to finish. The session token is never reused after the logout. Each
+  session has a hard 8 s deadline (after it, only the logout may be sent).
 * **At most one read per minute** (`poll.interval_secs` cannot go below 60),
   with exponential back-off on failures, one session at a time. Informs to
   the controller are served from a cache and never trigger a read.
@@ -627,6 +756,20 @@ throwaway controller.
 
 ## Adding a driver
 
+A driver is the only part that talks to the switch; everything else in the
+core is shared:
+
+```mermaid
+flowchart LR
+    CFG["config.toml<br/>switch.driver"] --> REG["crates/bridge/src/drivers.rs<br/>one arm per driver"]
+    REG -- "builds" --> BE["your crate:<br/>impl SwitchBackend"]
+    BE -- "hardware()" --> MOD["models::select<br/>UniFi model, if unifi_model = auto"]
+    POLL["poller + cache"] -- "read(), at most<br/>once a minute" --> BE
+    BE -. "SwitchSnapshot" .-> POLL
+    POLL --> AG["inform agent"]
+    MOD --> AG
+```
+
 1. Create a crate (e.g. `crates/backend-<family>`) depending on
    `switch-inform-core`, and implement `switch_inform_core::SwitchBackend`:
    * `hardware()` declares the ports (index, RJ45 or cage, max speed) and PoE;
@@ -664,6 +807,24 @@ source of the version is `[workspace.package] version` in `Cargo.toml`; the
 changes are listed in [CHANGELOG.md](CHANGELOG.md). While the version is
 `0.y.z`, a minor bump may change the configuration format.
 
+```mermaid
+flowchart LR
+    F["feat/… or fix/…"]
+    D["develop"]
+    M["main"]
+    PD["images :develop<br/>and :sha-&lt;short&gt;"]
+    REL["tag vX.Y.Z + GitHub Release<br/>(notes, binaries, SHA-256)"]
+    IMG["images :X.Y.Z, :main,<br/>:X.Y and :latest (stable only)"]
+    NONE["nothing published"]
+
+    F -- "PR, green CI<br/>(image built, not pushed)" --> D
+    D -- "push" --> PD
+    D -- "release PR: version bump,<br/>dated CHANGELOG section" --> M
+    M -- "push, version not tagged yet" --> REL
+    M -- "push, version not tagged yet" --> IMG
+    M -. "push without a version bump" .-> NONE
+```
+
 * Work happens on `feat/…` or `fix/…` branches, merged into **`develop`**
   through pull requests with green CI.
 * A release starts on `develop`, through a pull request: it bumps the version
@@ -672,10 +833,8 @@ changes are listed in [CHANGELOG.md](CHANGELOG.md). While the version is
   CI rejects any other source, a version whose tag already exists, and an
   undated CHANGELOG section, including when an existing pull request is
   retargeted to `main`.
-* On a push to `main` whose version has no tag yet, CI creates the annotated
-  tag `vX.Y.Z` and the GitHub Release (notes from `CHANGELOG.md`, static
-  binaries for `x86_64` and `aarch64` with SHA-256), and pushes the images. A
-  push to `main` without a version bump publishes nothing.
+* The tag `vX.Y.Z` is annotated; the Release notes come from `CHANGELOG.md`
+  and the static binaries are built for `x86_64` and `aarch64`.
 
 Image tags on `ghcr.io/johandevl/switch-inform-bridge` (multi-arch
 `linux/amd64` + `linux/arm64`):
