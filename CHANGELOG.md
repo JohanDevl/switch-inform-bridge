@@ -13,6 +13,11 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 ## [Unreleased]
 
+### Changed
+
+- The repository is renamed `switch-inform-bridge` (was `netgear-unifi-bridge`),
+  matching the binary and image names. Old URLs redirect.
+
 ## [0.1.0] - 2026-12-21
 
 First version: step 1 of the project, **read-only**. In production against a
@@ -71,5 +76,5 @@ NETGEAR GS810EMX since 2026-12-21.
 - On a site with a UniFi OS gateway, the uplink rate the controller shows is
   computed by the gateway, not from the bridge's counters.
 
-[Unreleased]: https://github.com/JohanDevl/netgear-unifi-bridge/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/JohanDevl/netgear-unifi-bridge/releases/tag/v0.1.0
+[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/JohanDevl/switch-inform-bridge/releases/tag/v0.1.0

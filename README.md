@@ -4,9 +4,9 @@
 
 **Show a non-UniFi managed switch in UniFi Network: no flashing, no firmware change, read-only.**
 
-[![CI](https://github.com/JohanDevl/netgear-unifi-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JohanDevl/netgear-unifi-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/JohanDevl/netgear-unifi-bridge?sort=semver)](https://github.com/JohanDevl/netgear-unifi-bridge/releases/latest)
-[![Image](https://img.shields.io/badge/ghcr.io-switch--inform--bridge-2496ED?logo=docker&logoColor=white)](https://github.com/JohanDevl/netgear-unifi-bridge/pkgs/container/switch-inform-bridge)
+[![CI](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/JohanDevl/switch-inform-bridge?sort=semver)](https://github.com/JohanDevl/switch-inform-bridge/releases/latest)
+[![Image](https://img.shields.io/badge/ghcr.io-switch--inform--bridge-2496ED?logo=docker&logoColor=white)](https://github.com/JohanDevl/switch-inform-bridge/pkgs/container/switch-inform-bridge)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![MSRV](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](Cargo.toml)
 [![Switch access: read-only](https://img.shields.io/badge/switch%20access-read--only-success)](#safety-guarantees)
@@ -211,13 +211,13 @@ switch (HTTP, port 80) and the controller (inform port, 8080 by default).
 
 ### Release binary
 
-Each [release](https://github.com/JohanDevl/netgear-unifi-bridge/releases)
+Each [release](https://github.com/JohanDevl/switch-inform-bridge/releases)
 ships static Linux binaries (musl, no runtime dependency) for `x86_64` and
 `aarch64`, with their SHA-256:
 
 ```sh
 v=0.1.0; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
-base=https://github.com/JohanDevl/netgear-unifi-bridge/releases/download/v$v
+base=https://github.com/JohanDevl/switch-inform-bridge/releases/download/v$v
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz"
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz.sha256"
 sha256sum -c "switch-inform-bridge-v$v-$t.tar.gz.sha256"
@@ -233,8 +233,8 @@ at least 30 s, as a dedicated user that owns the `state_file` directory.
 Rust **1.88** or newer:
 
 ```sh
-git clone https://github.com/JohanDevl/netgear-unifi-bridge.git
-cd netgear-unifi-bridge
+git clone https://github.com/JohanDevl/switch-inform-bridge.git
+cd switch-inform-bridge
 cargo build --release --locked
 ./target/release/switch-inform-bridge --config config.toml check
 ```

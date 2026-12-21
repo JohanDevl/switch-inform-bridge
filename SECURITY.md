@@ -9,7 +9,7 @@ for testing.
 
 Please **do not open a public issue** for a security problem. Report it
 privately through GitHub's
-[private vulnerability reporting](https://github.com/JohanDevl/netgear-unifi-bridge/security/advisories/new)
+[private vulnerability reporting](https://github.com/JohanDevl/switch-inform-bridge/security/advisories/new)
 ("Report a vulnerability" in the Security tab).
 
 Include what you found, the version or image tag, and how to reproduce it,
