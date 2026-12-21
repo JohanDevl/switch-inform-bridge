@@ -56,9 +56,9 @@ NETGEAR GS810EMX since 2026-12-21.
   cross-compiled) on GHCR, static musl release binaries with SHA-256
   checksums, and a GitHub Release per version, all published by CI from
   `main`. CI on a self-hosted runner, MSRV check (Rust 1.88), `cargo-deny`
-  audit, Dependabot. (#2, #7)
+  audit, Dependabot. (#2, #8)
 - README, `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates.
-  (#5, #7)
+  (#5, #8)
 
 ### Known limitations
 
