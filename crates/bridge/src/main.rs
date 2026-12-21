@@ -15,7 +15,7 @@ use switch_inform_core::models::{self, UnifiModel};
 use switch_inform_core::payload::DeviceIdentity;
 use switch_inform_core::poller::{self, PollPolicy, SnapshotCache};
 use switch_inform_core::state::StateStore;
-use switch_inform_core::HardwareInfo;
+use switch_inform_core::{HardwareInfo, Mac};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -165,9 +165,34 @@ fn check_state_writable(store: &StateStore) -> Result<()> {
     })
 }
 
+/// Refuse to start with a device key adopted under another MAC: the
+/// controller would see an unknown device sending undecipherable informs.
+fn check_state_mac(store: &StateStore, mac: Mac) -> Result<()> {
+    // An unreadable file is handled (and logged) by the agent itself.
+    let Ok(state) = store.load() else {
+        return Ok(());
+    };
+    if let Some(old) = state.issued_for_other_mac(mac) {
+        bail!(
+            "{} was adopted with MAC {old}, but inform.mac is now {mac}. After changing \
+             inform.mac, delete this file, then forget the old device in the controller \
+             and adopt the new one",
+            store.path().display()
+        );
+    }
+    Ok(())
+}
+
 async fn run(cfg: Config) -> Result<()> {
     let store = StateStore::new(cfg.inform.state_file.clone());
     check_state_writable(&store)?;
+    check_state_mac(&store, cfg.inform.mac)?;
+    if !cfg.inform.mac.is_locally_administered() {
+        info!(
+            mac = %cfg.inform.mac,
+            "inform.mac is a universally administered address: it must be the switch's own MAC"
+        );
+    }
     let d = drivers::build(&cfg)?;
     let hw = d.backend.hardware();
     let model = pick_model(&cfg, &hw)?;
@@ -198,6 +223,7 @@ async fn run(cfg: Config) -> Result<()> {
             inform_url: cfg.inform.url.clone(),
             inform_ip: String::new(),
             uplink_port: cfg.inform.uplink_port,
+            uplink_neighbor: cfg.uplink_neighbor(),
         },
         hardware: hw,
         cache,
@@ -278,5 +304,27 @@ mod tests {
         let err = check_state_writable(&StateStore::new(file.join("state.json"))).unwrap_err();
         assert!(format!("{err:#}").contains("chown 65532:65532"));
         check_state_writable(&StateStore::new(dir.path().join("data/state.json"))).unwrap();
+    }
+
+    #[test]
+    fn a_state_adopted_under_another_mac_stops_the_bridge() {
+        use switch_inform_core::state::AdoptionState;
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("state.json"));
+        let old: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let new: Mac = "00:00:5e:00:53:01".parse().unwrap();
+        // No file yet: fine.
+        check_state_mac(&store, new).unwrap();
+        store
+            .save(&AdoptionState {
+                adopted: true,
+                mac: Some(old),
+                ..Default::default()
+            })
+            .unwrap();
+        check_state_mac(&store, old).unwrap();
+        let err = check_state_mac(&store, new).unwrap_err().to_string();
+        assert!(err.contains("02:00:00:00:00:01"), "{err}");
+        assert!(err.contains("delete this file"), "{err}");
     }
 }

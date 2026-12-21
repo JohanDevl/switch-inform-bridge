@@ -180,6 +180,9 @@ impl Agent {
                         debug!(kind = %out.kind, "controller reply");
                     }
                     if out.state_changed {
+                        // Remember which MAC the key belongs to (see
+                        // `AdoptionState::issued_for_other_mac`).
+                        state.mac = state.adopted.then_some(id.mac);
                         if let Err(e) = self.store.save(&state) {
                             error!(
                                 error = %e,

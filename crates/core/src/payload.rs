@@ -1,10 +1,10 @@
 //! Build the JSON status a UniFi switch sends in each inform.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::backend::{HardwareInfo, PortMedia};
+use crate::backend::{HardwareInfo, MacEntry, PortMedia};
 use crate::mac::Mac;
 use crate::models::UnifiModel;
 use crate::poller::Cached;
@@ -25,6 +25,37 @@ pub struct DeviceIdentity {
     pub inform_ip: String,
     /// 1-based uplink port.
     pub uplink_port: u16,
+    /// Device on the other end of the uplink cable, if configured. Reported
+    /// as an LLDP neighbour so the controller can draw the link to it.
+    pub uplink_neighbor: Option<UplinkNeighbor>,
+}
+
+/// Upstream neighbour of the uplink port, as a UniFi switch would learn it
+/// through LLDP. Non-UniFi switches handled by a backend usually cannot report
+/// LLDP, so this comes from the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UplinkNeighbor {
+    /// MAC of the upstream device as the controller knows it (LLDP chassis ID).
+    pub chassis_mac: Mac,
+    /// 1-based port number on the upstream device.
+    pub port: u16,
+    /// LLDP port ID text. UniFi devices send `Port N`, which the controller
+    /// turns into the uplink's remote port number.
+    pub port_id: String,
+}
+
+impl UplinkNeighbor {
+    pub fn new(chassis_mac: Mac, port: u16, port_id: Option<String>) -> Self {
+        let port_id = port_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Port {port}"));
+        Self {
+            chassis_mac,
+            port,
+            port_id,
+        }
+    }
 }
 
 /// Build a full status payload from the cache. `uptime_s` is the bridge's
@@ -44,6 +75,10 @@ pub fn build(
         .and_then(|c| c.snapshot.uptime_s)
         .unwrap_or(bridge_uptime_s)
         .max(1);
+    let now_mono = Instant::now();
+    let macs: &[MacEntry] = cached
+        .map(|c| c.snapshot.mac_table.as_slice())
+        .unwrap_or(&[]);
     let port_table: Vec<Value> = hw
         .ports
         .iter()
@@ -55,6 +90,10 @@ pub fn build(
                 .and_then(|i| cached.and_then(|c| c.rates.get(i)).copied())
                 .unwrap_or_default();
             let up = p.is_some_and(|p| p.up);
+            // Ramped between reads: see `Cached::counters_at`.
+            let (rx_bytes, tx_bytes) = live
+                .and_then(|i| cached.map(|c| c.counters_at(i, now_mono)))
+                .unwrap_or((0, 0));
             let media = match spec.media {
                 PortMedia::Copper if spec.max_speed_mbps > 1000 => "XGE",
                 PortMedia::Copper => "GE",
@@ -65,7 +104,22 @@ pub fn build(
                 .and_then(|p| p.description.clone())
                 .filter(|d| !d.trim().is_empty())
                 .unwrap_or_else(|| format!("Port {idx}"));
-            json!({
+            // UniFi switches report the clients learnt on a port inside the
+            // port row; the controller attaches a client to the deepest
+            // device that sees it on a non-uplink port.
+            let port_macs: Vec<Value> = macs
+                .iter()
+                .filter(|m| m.port == idx)
+                .map(|m| mac_entry_json(m, uptime))
+                .collect();
+            // Rates come from the last two reads and stay constant until the
+            // next one (see `poller::compute_rates`).
+            let (rx_r, tx_r) = if up {
+                (rate.rx_bps.round() as u64, rate.tx_bps.round() as u64)
+            } else {
+                (0, 0)
+            };
+            let mut row = json!({
                 "port_idx": idx,
                 "name": name,
                 "media": media,
@@ -75,10 +129,11 @@ pub fn build(
                 "full_duplex": p.is_some_and(|p| p.full_duplex),
                 "autoneg": true,
                 "is_uplink": idx == id.uplink_port,
-                "rx_bytes": p.map(|p| p.rx_bytes).unwrap_or(0),
-                "tx_bytes": p.map(|p| p.tx_bytes).unwrap_or(0),
-                "rx_bytes-r": rate.rx_bps.round() as u64,
-                "tx_bytes-r": rate.tx_bps.round() as u64,
+                "rx_bytes": rx_bytes,
+                "tx_bytes": tx_bytes,
+                "rx_bytes-r": rx_r,
+                "tx_bytes-r": tx_r,
+                "bytes-r": rx_r + tx_r,
                 "rx_errors": p.map(|p| p.rx_crc_errors).unwrap_or(0),
                 "tx_errors": 0,
                 "rx_packets": 0, "tx_packets": 0,
@@ -93,7 +148,16 @@ pub fn build(
                 "op_mode": "switch",
                 "masked": false,
                 "aggregated_by": false,
-            })
+                "mac_table_count": port_macs.len(),
+                "mac_table": port_macs,
+            });
+            if idx == id.uplink_port {
+                // Bit/s on the selected uplink row: read by Network 10.5+ for
+                // the live rate of the device's uplink (unifi-stubd notes).
+                row["rx_rate"] = json!(rx_r * 8);
+                row["tx_rate"] = json!(tx_r * 8);
+            }
+            row
         })
         .collect();
 
@@ -101,17 +165,27 @@ pub fn build(
         .iter()
         .find(|p| p["port_idx"] == id.uplink_port)
         .cloned();
-    let mac_table: Vec<Value> = cached
-        .map(|c| {
-            c.snapshot
-                .mac_table
-                .iter()
-                .map(|m| json!({"mac": m.mac.to_string(), "port_idx": m.port, "vlan": m.vlan, "age": 0, "static": false, "uptime": 0}))
-                .collect()
+    let mac_table: Vec<Value> = macs.iter().map(|m| mac_entry_json(m, uptime)).collect();
+    let uplink_up = uplink.as_ref().is_some_and(|u| u["up"] == true);
+    let up_field = |k: &str| uplink.as_ref().and_then(|u| u[k].as_u64()).unwrap_or(0);
+    let (up_rx, up_tx) = (up_field("rx_bytes"), up_field("tx_bytes"));
+    let (up_rx_r, up_tx_r) = (up_field("rx_bytes-r"), up_field("tx_bytes-r"));
+    // Like a real LLDP neighbour, the configured one is only reported while
+    // the uplink port has link.
+    let neighbor = id.uplink_neighbor.as_ref().filter(|_| uplink_up);
+    let lldp_table: Vec<Value> = neighbor
+        .map(|n| {
+            vec![json!({
+                "chassis_id": n.chassis_mac.to_string(),
+                "is_wired": true,
+                "local_port_idx": id.uplink_port,
+                "local_port_name": uplink.as_ref().map(|u| u["name"].clone()).unwrap_or(json!("")),
+                "port_id": n.port_id,
+            })]
         })
         .unwrap_or_default();
 
-    json!({
+    let mut status = json!({
         "mac": id.mac.to_string(),
         "ip": id.ip,
         "netmask": "255.255.255.0",
@@ -148,7 +222,7 @@ pub fn build(
         "total_max_power": 0,
         "port_table": port_table,
         "mac_table": mac_table,
-        "lldp_table": [],
+        "lldp_table": lldp_table,
         "num_port": hw.port_count(),
         "ethernet_table": [{"mac": id.mac.to_string(), "name": "eth0", "num_port": hw.port_count()}],
         // Management interface; the controller combines `uplink` (a selector
@@ -158,22 +232,66 @@ pub fn build(
             "mac": id.mac.to_string(),
             "ip": id.ip,
             "netmask": "255.255.255.0",
-            "up": uplink.as_ref().is_some_and(|u| u["up"] == true),
+            "up": uplink_up,
             "speed": uplink.as_ref().map(|u| u["speed"].clone()).unwrap_or(json!(0)),
             "full_duplex": true,
-            "rx_bytes": uplink.as_ref().map(|u| u["rx_bytes"].clone()).unwrap_or(json!(0)),
-            "tx_bytes": uplink.as_ref().map(|u| u["tx_bytes"].clone()).unwrap_or(json!(0)),
+            "num_port": hw.port_count(),
+            // Counters and rates of the physical uplink, in its direction.
+            // Network 10.5+ reads the live uplink rate from this row.
+            "rx_bytes": up_rx,
+            "tx_bytes": up_tx,
+            "rx_bytes-r": up_rx_r,
+            "tx_bytes-r": up_tx_r,
+            "bytes-r": up_rx_r + up_tx_r,
+            "rx_rate": up_rx_r * 8,
+            "tx_rate": up_tx_r * 8,
         }],
+        // Device-level traffic summary, seen from the clients: what the
+        // uplink receives is the device's download (root `tx`), and the
+        // other way round (unifi-stubd protocol notes).
+        "bytes": up_rx + up_tx,
+        "rx_bytes": up_tx,
+        "tx_bytes": up_rx,
+        "bytes-r": up_rx_r + up_tx_r,
+        "rx_bytes-r": up_tx_r,
+        "tx_bytes-r": up_rx_r,
+        "rx_rate": up_tx_r * 8,
+        "tx_rate": up_rx_r * 8,
         "system-stats": {"cpu": "0", "mem": "0", "uptime": uptime.to_string()},
         "sys_stats": {"loadavg_1": "0.00", "loadavg_5": "0.00", "loadavg_15": "0.00", "mem_total": 0, "mem_used": 0, "uptime": uptime},
         "uplink": "eth0",
+    });
+    if let Some(n) = neighbor {
+        // Last known upstream device, the shape real switches send next to
+        // their LLDP table.
+        status["last_uplink"] = json!({
+            "port_idx": id.uplink_port,
+            "uplink_mac": n.chassis_mac.to_string(),
+            "uplink_remote_port": n.port,
+            "type": "wire",
+        });
+    }
+    status
+}
+
+/// One learnt address. The switch reports no per-entry age or uptime, so the
+/// device uptime stands in: entries with a missing or tiny `uptime` are known
+/// to confuse the controller (unifi-stubd protocol notes).
+fn mac_entry_json(m: &MacEntry, uptime: u64) -> Value {
+    json!({
+        "mac": m.mac.to_string(),
+        "port_idx": m.port,
+        "vlan": m.vlan,
+        "age": 0,
+        "static": false,
+        "uptime": uptime,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{PortSpec, PortState, SwitchSnapshot};
+    use crate::backend::{MacEntry, PortSpec, PortState, SwitchSnapshot};
     use crate::models;
     use crate::poller::PortRates;
     use std::time::{Duration, Instant};
@@ -203,7 +321,214 @@ mod tests {
             inform_url: "http://192.0.2.1:8080/inform".into(),
             inform_ip: "192.0.2.1".into(),
             uplink_port: 1,
+            uplink_neighbor: None,
         }
+    }
+
+    fn port(index: u16, up: bool) -> PortState {
+        PortState {
+            index,
+            up,
+            speed_mbps: if up { 1000 } else { 0 },
+            full_duplex: up,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn cached(ports: Vec<PortState>, mac_table: Vec<MacEntry>) -> Cached {
+        let rates = vec![PortRates::default(); ports.len()];
+        Cached {
+            snapshot: SwitchSnapshot {
+                taken_at: SystemTime::now(),
+                model_read: None,
+                firmware_read: None,
+                ports,
+                mac_table,
+                uptime_s: None,
+            },
+            rates,
+            read_at: Instant::now(),
+            read_took: Duration::from_secs(1),
+            ramp_from: vec![],
+            ramp_span: Duration::ZERO,
+        }
+    }
+
+    fn adopted() -> AdoptionState {
+        AdoptionState {
+            adopted: true,
+            ..Default::default()
+        }
+    }
+
+    fn with_neighbor() -> DeviceIdentity {
+        DeviceIdentity {
+            uplink_port: 2,
+            uplink_neighbor: Some(UplinkNeighbor::new(
+                "02:00:00:00:00:fe".parse().unwrap(),
+                5,
+                None,
+            )),
+            ..id()
+        }
+    }
+
+    #[test]
+    fn no_neighbor_configured_means_empty_lldp_table_and_no_last_uplink() {
+        let c = cached(vec![port(1, true), port(2, true)], vec![]);
+        let v = build(&id(), &hw(), &adopted(), Some(&c), 10);
+        assert_eq!(v["lldp_table"], json!([]));
+        assert!(v.get("last_uplink").is_none());
+    }
+
+    #[test]
+    fn uplink_neighbor_is_reported_as_lldp_on_the_uplink_port() {
+        let mut p2 = port(2, true);
+        p2.description = Some("to-gateway".into());
+        let c = cached(vec![port(1, true), p2], vec![]);
+        let v = build(&with_neighbor(), &hw(), &adopted(), Some(&c), 10);
+        assert_eq!(
+            v["lldp_table"],
+            json!([{
+                "chassis_id": "02:00:00:00:00:fe",
+                "is_wired": true,
+                "local_port_idx": 2,
+                "local_port_name": "to-gateway",
+                "port_id": "Port 5",
+            }])
+        );
+        assert_eq!(
+            v["last_uplink"],
+            json!({"port_idx": 2, "uplink_mac": "02:00:00:00:00:fe", "uplink_remote_port": 5, "type": "wire"})
+        );
+        // The uplink flag follows the configured uplink port.
+        assert_eq!(v["port_table"][1]["is_uplink"], true);
+        assert_eq!(v["port_table"][0]["is_uplink"], false);
+    }
+
+    #[test]
+    fn neighbor_port_id_can_be_overridden() {
+        let mut ident = with_neighbor();
+        ident.uplink_neighbor = Some(UplinkNeighbor::new(
+            "02:00:00:00:00:fe".parse().unwrap(),
+            5,
+            Some("  eth4 ".into()),
+        ));
+        let c = cached(vec![port(2, true)], vec![]);
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 10);
+        assert_eq!(v["lldp_table"][0]["port_id"], "eth4");
+        assert_eq!(v["last_uplink"]["uplink_remote_port"], 5);
+        let blank = UplinkNeighbor::new("02:00:00:00:00:fe".parse().unwrap(), 7, Some(" ".into()));
+        assert_eq!(blank.port_id, "Port 7");
+    }
+
+    #[test]
+    fn no_lldp_neighbor_while_the_uplink_port_is_down_or_unread() {
+        let c = cached(vec![port(1, true), port(2, false)], vec![]);
+        let v = build(&with_neighbor(), &hw(), &adopted(), Some(&c), 10);
+        assert_eq!(v["lldp_table"], json!([]));
+        assert!(v.get("last_uplink").is_none());
+        let v = build(&with_neighbor(), &hw(), &AdoptionState::default(), None, 0);
+        assert_eq!(v["lldp_table"], json!([]));
+    }
+
+    #[test]
+    fn mac_table_entries_land_in_their_port_row() {
+        let e = |mac: &str, port: u16| MacEntry {
+            mac: mac.parse().unwrap(),
+            port,
+            vlan: 1,
+        };
+        let c = cached(
+            vec![port(1, true), port(2, true), port(3, true)],
+            vec![
+                e("02:00:00:00:10:01", 2),
+                e("02:00:00:00:10:02", 3),
+                e("02:00:00:00:10:03", 3),
+            ],
+        );
+        let v = build(&id(), &hw(), &adopted(), Some(&c), 100);
+        let pt = v["port_table"].as_array().unwrap();
+        assert_eq!(pt[0]["mac_table"], json!([]));
+        assert_eq!(pt[0]["mac_table_count"], 0);
+        assert_eq!(pt[1]["mac_table_count"], 1);
+        assert_eq!(
+            pt[1]["mac_table"],
+            json!([{"mac": "02:00:00:00:10:01", "port_idx": 2, "vlan": 1, "age": 0, "static": false, "uptime": 100}])
+        );
+        let p3: Vec<&str> = pt[2]["mac_table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["mac"].as_str().unwrap())
+            .collect();
+        assert_eq!(p3, ["02:00:00:00:10:02", "02:00:00:00:10:03"]);
+        assert_eq!(v["mac_table"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn rates_are_reported_on_ports_uplink_interface_and_root() {
+        let mut p2 = port(2, true);
+        p2.rx_bytes = 5_000;
+        p2.tx_bytes = 7_000;
+        let mut c = cached(vec![port(1, true), p2, port(3, false)], vec![]);
+        c.rates = vec![
+            PortRates {
+                rx_bps: 10.4,
+                tx_bps: 20.0,
+            },
+            PortRates {
+                rx_bps: 1_000.0,
+                tx_bps: 250.0,
+            },
+            // A port down at the last read reports no rate.
+            PortRates {
+                rx_bps: 99.0,
+                tx_bps: 99.0,
+            },
+        ];
+        let v = build(&with_neighbor(), &hw(), &adopted(), Some(&c), 10);
+        let pt = &v["port_table"];
+        assert_eq!(pt[0]["rx_bytes-r"], 10);
+        assert_eq!(pt[0]["bytes-r"], 30);
+        assert!(
+            pt[0].get("rx_rate").is_none(),
+            "bit/s only on the uplink row"
+        );
+        assert_eq!(pt[1]["rx_rate"], 8_000);
+        assert_eq!(pt[1]["tx_rate"], 2_000);
+        assert_eq!(pt[2]["rx_bytes-r"], 0);
+        assert_eq!(pt[2]["bytes-r"], 0);
+        let ifr = &v["if_table"][0];
+        assert_eq!(ifr["rx_bytes"], 5_000);
+        assert_eq!(ifr["tx_bytes"], 7_000);
+        assert_eq!(ifr["rx_bytes-r"], 1_000);
+        assert_eq!(ifr["tx_bytes-r"], 250);
+        assert_eq!(ifr["bytes-r"], 1_250);
+        assert_eq!(ifr["rx_rate"], 8_000);
+        assert_eq!(ifr["tx_rate"], 2_000);
+        // Root summary: uplink RX is the device's download (root TX).
+        assert_eq!(v["tx_bytes"], 5_000);
+        assert_eq!(v["rx_bytes"], 7_000);
+        assert_eq!(v["bytes"], 12_000);
+        assert_eq!(v["tx_bytes-r"], 1_000);
+        assert_eq!(v["rx_bytes-r"], 250);
+        assert_eq!(v["bytes-r"], 1_250);
+        assert_eq!(v["tx_rate"], 8_000);
+        assert_eq!(v["rx_rate"], 2_000);
+    }
+
+    #[test]
+    fn empty_backend_mac_table_gives_empty_tables_everywhere() {
+        let c = cached(vec![port(1, true)], vec![]);
+        let v = build(&id(), &hw(), &adopted(), Some(&c), 10);
+        assert_eq!(v["mac_table"], json!([]));
+        assert!(v["port_table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["mac_table"] == json!([]) && p["mac_table_count"] == 0));
     }
 
     #[test]
@@ -247,6 +572,8 @@ mod tests {
             ],
             read_at: Instant::now(),
             read_took: Duration::from_secs(3),
+            ramp_from: vec![],
+            ramp_span: Duration::ZERO,
         };
         let st = AdoptionState {
             adopted: true,
