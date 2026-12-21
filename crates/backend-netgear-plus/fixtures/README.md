@@ -17,5 +17,11 @@ The page structure follows the EMx sample pages shipped with
 | `port_settings.html` | `GET /iss/specific/port_settings.html` |
 | `interface_stats.html` | `GET /iss/specific/interface_stats.html` |
 | `logout.html` | `GET /iss/specific/logout.html` (redirect to login) |
+| `interface_stats_labelled.html` | parser regression only (not served): firmware 1.7.1.3 layout with unclosed `<tr>`, no `portID`, and first cells that carry more than the port number (`1 <span>…`, `9<br>…`, `<th>10&nbsp;(…)`) |
+
+`interface_stats_labelled.html` is written by hand. A first real read on
+GS810EMX 1.7.1.3 lost ports 1, 9 and 10 with an exact-number rule on the first
+cell; the labels used here (`uplink`, and the factory labels `Media Streaming`
+and `Gaming`) are generic and contain no user data.
 
 Set `switch.fixtures_dir` to this directory to run the bridge without a switch.

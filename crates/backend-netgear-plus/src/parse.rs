@@ -13,11 +13,17 @@ pub enum ParseError {
     NoRand,
     #[error("login reply has no session token (wrong password or session already open)")]
     NoToken,
-    #[error("{page}: expected ports 1..={expected}, found {found:?}")]
+    #[error(
+        "{page}: expected ports 1..={expected}, found {found:?}; unrecognised rows: {rejected:?}"
+    )]
     PortSet {
         page: &'static str,
         expected: u16,
         found: Vec<u16>,
+        /// Shape of the table rows that were not recognised as port rows
+        /// (cell counts and the start of the first cell only, never counters),
+        /// so that a new firmware layout can be diagnosed from the log alone.
+        rejected: Vec<String>,
     },
     #[error("{0}: page is the login page (session not valid)")]
     NotLoggedIn(&'static str),
@@ -166,6 +172,7 @@ pub fn port_settings(html: &str, ports: u16) -> Result<Vec<PortStatusRow>, Parse
         "port_settings",
         rows.iter().map(|r| r.port).collect(),
         ports,
+        Vec::new(),
     )?;
     rows.sort_by_key(|r| r.port);
     Ok(rows)
@@ -180,25 +187,38 @@ pub struct PortCounters {
     pub crc_errors: u64,
 }
 
-/// `interface_stats.html`: data rows whose first cell is the port number,
-/// followed by bytes received, bytes sent, CRC error packets.
+/// `interface_stats.html`: data rows whose first cell **starts with** the port
+/// number, followed by bytes received, bytes sent, CRC error packets.
+///
+/// Row recognition mirrors the parser proven on GS810EMX firmware 1.7.1.3:
+/// every `tr` with at least one `td`, direct `td`/`th` cells, at least 4 cells,
+/// first cell beginning with a number (e.g. `1 Uplink`). A first real read on
+/// that firmware lost ports 1, 9 and 10 with a stricter rule (exact number,
+/// `td` only). Non-numeric counter cells read as 0.
 pub fn interface_stats(html: &str, ports: u16) -> Result<Vec<PortCounters>, ParseError> {
     if is_login_page(html) {
         return Err(ParseError::NotLoggedIn("interface_stats"));
     }
     let doc = Html::parse_document(html);
+    let cell = sel("td, th");
     let td = sel("td");
     let mut rows: Vec<PortCounters> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
     for tr in doc.select(&sel("tr")) {
         // Only direct cells: nested layout tables must not be flattened.
-        let cells: Vec<String> = direct_cells(&tr, &td).iter().map(text).collect();
-        if cells.len() < 4 {
+        let elems = direct_cells(&tr, &cell);
+        if !elems.iter().any(|c| td.matches(c)) {
             continue;
         }
-        let Ok(port) = cells[0].parse::<u16>() else {
+        let cells: Vec<String> = elems.iter().map(text).collect();
+        let port = leading_port_number(&cells[0]);
+        let Some(port) = port.filter(|_| cells.len() >= 4) else {
+            if cells.len() >= 4 || port.is_some() {
+                rejected.push(row_shape(&elems, &cells));
+            }
             continue;
         };
-        let num = |s: &str| s.replace(',', "").parse::<u64>().unwrap_or(0);
+        let num = |s: &str| s.replace(',', "").trim().parse::<u64>().unwrap_or(0);
         if rows.iter().any(|r| r.port == port) {
             continue;
         }
@@ -213,6 +233,7 @@ pub fn interface_stats(html: &str, ports: u16) -> Result<Vec<PortCounters>, Pars
         "interface_stats",
         rows.iter().map(|r| r.port).collect(),
         ports,
+        rejected,
     )?;
     rows.sort_by_key(|r| r.port);
     Ok(rows)
@@ -225,13 +246,43 @@ fn direct_cells<'a>(tr: &ElementRef<'a>, td: &Selector) -> Vec<ElementRef<'a>> {
         .collect()
 }
 
-fn check_ports(page: &'static str, mut found: Vec<u16>, expected: u16) -> Result<(), ParseError> {
+/// Port number at the start of a cell: `1`, `1 Uplink`, `9 (Media Streaming)`.
+/// A number directly followed by `.` or `,` (`2.5G`, `1,234`) is not a port.
+fn leading_port_number(cell: &str) -> Option<u16> {
+    let t = cell.trim_start();
+    let end = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    if end == 0 || matches!(t[end..].chars().next(), Some('.' | ',')) {
+        return None;
+    }
+    t[..end].parse().ok()
+}
+
+/// Layout summary of an unrecognised row, for diagnostics: number of cells,
+/// number of `th`, and the first 24 characters of the first cell (a port label
+/// at most; counters are never included).
+fn row_shape(elems: &[ElementRef<'_>], cells: &[String]) -> String {
+    let th = elems.iter().filter(|e| e.value().name() == "th").count();
+    let first: String = cells
+        .first()
+        .map(|c| c.chars().take(24).collect())
+        .unwrap_or_default();
+    format!("cells={} th={th} first={first:?}", cells.len())
+}
+
+fn check_ports(
+    page: &'static str,
+    mut found: Vec<u16>,
+    expected: u16,
+    mut rejected: Vec<String>,
+) -> Result<(), ParseError> {
     found.sort_unstable();
     if found != (1..=expected).collect::<Vec<_>>() {
+        rejected.truncate(12);
         return Err(ParseError::PortSet {
             page,
             expected,
             found,
+            rejected,
         });
     }
     Ok(())
@@ -313,6 +364,103 @@ mod tests {
             "<tr class=\"portID\">\n          <td class=\"def firstCol\"",
         );
         assert_eq!(interface_stats(&html, 10).unwrap().len(), 10);
+    }
+
+    /// Regression: first real read on GS810EMX 1.7.1.3 failed with
+    /// "expected ports 1..=10, found [2, 3, 4, 5, 6, 7, 8]". Rows have no
+    /// `class="portID"`, no `</tr>`, and the first cell of ports 1, 9 and 10
+    /// carries more than the bare number (label, `<br>`, `th`, `&nbsp;`).
+    #[test]
+    fn interface_stats_labelled_first_cells_regression() {
+        let html = fixture("interface_stats_labelled.html");
+        assert!(!html.contains("portID"));
+        let rows = interface_stats(&html, 10).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.port).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[0].rx_bytes, 912_345_678_901);
+        assert_eq!(rows[0].tx_bytes, 98_765_432_109);
+        assert_eq!(rows[2].crc_errors, 3);
+        // `9<br>Media Streaming`; non-numeric CRC cell reads as 0.
+        assert_eq!(
+            rows[8],
+            PortCounters {
+                port: 9,
+                rx_bytes: 7777,
+                tx_bytes: 8888,
+                crc_errors: 0
+            }
+        );
+        // `<th>10&nbsp;(Gaming)</th>`, thousands separator in a counter.
+        assert_eq!(
+            rows[9],
+            PortCounters {
+                port: 10,
+                rx_bytes: 1000,
+                tx_bytes: 2000,
+                crc_errors: 1
+            }
+        );
+    }
+
+    #[test]
+    fn unrecognised_rows_are_described_in_the_error() {
+        // Break port 9 the way an unknown firmware could: label before the number.
+        let html = fixture("interface_stats_labelled.html")
+            .replace("9<br>Media Streaming", "Media Streaming 9");
+        let err = interface_stats(&html, 10).unwrap_err();
+        let ParseError::PortSet {
+            found, rejected, ..
+        } = &err
+        else {
+            panic!("unexpected error {err:?}");
+        };
+        assert!(!found.contains(&9));
+        // The header row and the broken row, nothing else.
+        assert_eq!(
+            rejected,
+            &[
+                r#"cells=4 th=0 first="Port""#,
+                r#"cells=4 th=0 first="Media Streaming 9""#
+            ]
+        );
+        // Counters never appear in the diagnostic.
+        assert!(!err.to_string().contains("7777"));
+    }
+
+    #[test]
+    fn leading_port_numbers() {
+        assert_eq!(leading_port_number("1"), Some(1));
+        assert_eq!(leading_port_number(" 10 (Gaming)"), Some(10));
+        assert_eq!(leading_port_number("9 Media Streaming"), Some(9));
+        assert_eq!(leading_port_number("1*"), Some(1));
+        assert_eq!(leading_port_number("2.5G"), None);
+        assert_eq!(leading_port_number("1,234"), None);
+        assert_eq!(leading_port_number("Port"), None);
+        assert_eq!(leading_port_number(""), None);
+        assert_eq!(leading_port_number("99999999"), None);
+    }
+
+    #[test]
+    fn port_settings_labelled_port_cells() {
+        // Same firmware quirk applied to port_settings: label text in the port
+        // cell, no class="portID", no </tr>. Ports come from PORT_NO.
+        let html = fixture("port_settings.html")
+            .replace("<tr class=\"portID\">", "<tr>")
+            .replace("</tr>\n              <tr>", "\n              <tr>")
+            .replace("sel=\"text\">9\n", "sel=\"text\">9<br>Media Streaming\n")
+            .replace("sel=\"text\">10\n", "sel=\"text\">10&nbsp;(Gaming)\n")
+            .replace("sel=\"text\">1\n", "sel=\"text\">1 <span>uplink</span>\n");
+        assert!(html.contains("Media Streaming") && html.contains("(Gaming)"));
+        assert!(!html.contains("portID"));
+        let rows = port_settings(&html, 10).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.port).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[0].speed_mbps, 10_000);
+        assert!(rows[8..].iter().all(|r| !r.up));
     }
 
     #[test]
