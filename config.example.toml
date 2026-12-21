@@ -18,9 +18,20 @@ stale_after_intervals = 5        # no good read for 5 intervals: stop informing 
 
 [inform]
 url = "http://192.0.2.1:8080/inform"   # your controller's inform URL
-mac = "02:00:00:00:00:01"              # MAC presented to the controller (locally administered)
+# MAC presented to the controller. Recommended in production: the switch's own
+# MAC (printed on its label), e.g. "00:00:5e:00:53:01". A locally administered
+# MAC like the one below suits a lab, or an `ip` different from the switch's.
+# After changing it: delete state_file, forget the old device, adopt again.
+mac = "02:00:00:00:00:01"
 ip = "192.0.2.10"                      # IP shown in the controller (usually the switch's)
 hostname = "gs810emx"
 unifi_model = "auto"                   # or an explicit code, e.g. "USLP8P"
 uplink_port = 1
 state_file = "/data/state.json"        # adoption key, created with mode 0600
+
+# Optional: the device at the other end of the uplink cable, reported to the
+# controller as an LLDP neighbour of uplink_port so the topology draws the link.
+# [inform.uplink_neighbor]
+# chassis_mac = "00:00:5e:00:53:fe"    # MAC of the gateway/switch, as shown in the controller
+# port = 5                             # its port the switch is plugged into
+# port_id = "Port 5"                   # optional, defaults to "Port <port>"

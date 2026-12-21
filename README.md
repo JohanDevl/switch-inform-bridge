@@ -59,7 +59,13 @@ contains no code able to change a setting on the switch.
 * **Cache** (`crates/core/src/poller.rs`): a single task reads the switch at
   the configured interval (minimum 60 s, exponential back-off up to 15 min on
   failures) and keeps the last snapshot. Byte rates are computed from two
-  consecutive snapshots. If no read has succeeded for
+  consecutive successful reads (byte delta / time delta) and stay constant
+  until the next read: every inform served from the cache reports the same
+  rate, with no drop to zero between reads (the byte counters themselves are
+  ramped between reads, see "Topology"). A counter going backwards (switch
+  reboot, cleared counters) or a delta above what the link can carry gives a
+  rate of 0 for that interval instead of a spike; after a failed read the next
+  good one averages over the whole gap. If no read has succeeded for
   `poll.stale_after_intervals` intervals (default 5, i.e. 5 minutes), the
   bridge **stops informing** until a read succeeds again: the controller shows
   the device offline rather than a frozen state (ports up, counters stuck).
@@ -104,22 +110,103 @@ stale_after_intervals = 5              # no good read for 5 intervals: stop info
 
 [inform]
 url = "http://192.0.2.1:8080/inform"   # controller inform URL
-mac = "02:00:00:00:00:01"              # MAC shown in the controller (locally administered)
+mac = "02:00:00:00:00:01"              # MAC shown in the controller (see "Which MAC")
 ip = "192.0.2.10"                      # IP shown in the controller
 hostname = "gs810emx"
 unifi_model = "auto"                   # or e.g. "USLP8P"
-uplink_port = 1
+uplink_port = 1                        # switch port cabled to the gateway / upstream switch
 state_file = "/data/state.json"
+
+[inform.uplink_neighbor]               # optional, recommended (see "Topology")
+chassis_mac = "00:00:5e:00:53:fe"      # MAC of the upstream device, as shown in the controller
+port = 5                               # its port the switch is plugged into
+# port_id = "Port 5"                   # LLDP port ID, defaults to "Port <port>"
 ```
 
 * **Password**: first line of `password_file` (e.g. a Docker secret), or the
   `SIB_SWITCH_PASSWORD` environment variable. Never on the command line, never
   logged, zeroed on drop.
-* **MAC**: use a locally administered address (second hex digit 2, 6, A or E)
-  so it cannot collide with a real device. Keep it stable: the controller
-  caches the model per MAC.
 * **Inform URL**: if it uses a host name, the bridge resolves it (the
   controller rejects informs whose `inform_ip` is not an IP address).
+
+All addresses in this README and in `config.example.toml` are documentation
+values (RFC 5737 IPs, RFC 7042 `00:00:5e:00:53:xx` MACs, locally administered
+`02:…` MACs).
+
+### Which MAC
+
+**Recommended when the bridge represents the switch itself** (the usual case,
+`ip` = the switch's IP): set `inform.mac` to **the switch's own MAC** (on its
+label, or in its web UI). The gateway already sees that MAC on the port the
+switch is cabled to, and already knows the switch as a client with that IP:
+
+* a different MAC with the same IP makes the controller report an **IP
+  conflict** between the bridged device and the "client" that is the real
+  switch;
+* with the real MAC, the device and that client are one and the same: the
+  conflict disappears and the controller can attach the device to the gateway
+  port where it sees the MAC.
+
+Use a **locally administered** MAC (second hex digit 2, 6, A or E, e.g.
+`02:00:00:00:00:01`) only in a lab, or when `ip` is not the switch's own IP,
+so that it cannot collide with a real device.
+
+**Changing `inform.mac` means a new device for the controller** (it also
+caches the model per MAC):
+
+1. stop the bridge;
+2. delete `state_file` (the device key belongs to the old MAC);
+3. forget the old device in the controller;
+4. start the bridge and adopt the new device.
+
+The state file records the MAC its key was issued for: if `inform.mac` no
+longer matches it, the bridge refuses to start and says so, instead of
+informing with a key the controller cannot use. (Files written by earlier
+versions have no MAC recorded and are not checked.)
+
+### Topology
+
+A UniFi switch tells the controller which device it hangs off through LLDP.
+The NETGEAR switch's web UI exposes no LLDP neighbours, so the bridge reports
+the one you configure in `[inform.uplink_neighbor]`, on `uplink_port`, the way
+a UniFi switch does:
+
+* `lldp_table`: `chassis_id` = `chassis_mac`, `port_id` = `Port <port>`,
+  `local_port_idx` = `uplink_port`;
+* `last_uplink`: `uplink_mac`, `uplink_remote_port`.
+
+It is only reported while `uplink_port` has link, like a real neighbour. In a
+UniFi Network 10.6 lab the controller then sets the device's uplink to
+`uplink_source: "lldp_uplink"` with `uplink_mac` = the configured MAC, and
+draws the edge in the topology.
+
+Without it, the controller only learns the uplink from the gateway's own
+forwarding table. The switch itself sends very little traffic (the bridge,
+not the switch, talks to the controller), so its MAC can age out of the
+gateway's table: the link then **comes and goes**, and the device reports no
+`uplink_mac` of its own. Configure the neighbour even when
+`inform.mac` is the switch's real MAC; `chassis_mac` is the MAC the controller
+shows for the gateway (or upstream switch).
+
+**Traffic.** The controller computes the rates it displays (`rx_bytes-r`,
+`tx_bytes-r` of each port and of the uplink) **itself, from the byte counters
+of consecutive informs**; the `*-r` values the bridge sends are overwritten.
+The switch is read once a minute while informs go out every ~10 s, so raw
+counters would show 0 most of the time and a spike when they move (seen in a
+Network 10.6 lab: 0, 0, 0, then 3x the real rate). The bridge therefore
+reports byte counters that **ramp linearly over one read interval** from the
+previous read's values to the last read's values: their slope is the rate
+measured between two real reads, they never decrease, and they never exceed a
+value actually read (they lag one interval behind the switch). After a
+counter reset they jump to the new values without a ramp.
+
+The bridge also sends `rx_bytes-r`/`tx_bytes-r`/`bytes-r` on every port row,
+and the uplink rate where Network 10.5+ reads it: `rx_rate`/`tx_rate` (bit/s)
+on the uplink port row and in the `if_table` row named by `uplink`, plus the
+device-level `bytes`, `rx_bytes`, `tx_bytes`, `*-r`, `rx_rate`, `tx_rate`
+(seen from the clients: what the uplink receives is the device's download).
+Rates appear two poll intervals after the start (the first interval has no
+previous read), then change once per read.
 
 Commands:
 
@@ -210,9 +297,20 @@ configuration.
 * Read-only: port enable/disable, VLANs, names and PoE set in the controller
   are not applied (they are logged). The controller may show settings that do
   not exist on the switch.
-* No client list per port (the forwarding table is not read: it lives on
-  another page that is not allow-listed), no LLDP, no packet counters: only
-  link, speed, duplex, bytes in/out and CRC errors.
+* **No client list per port.** The GS810EMX/EMx web UI has no MAC address
+  table page: none in the NETGEAR user manuals (GS810EMX, GS110EMX), none in
+  `py-netgear-plus`'s EMx pages, and the HOME page's "switch connections" is
+  only a count. So `mac_table` stays empty and the controller keeps showing
+  the clients behind the switch **directly under the gateway port** the switch
+  is plugged into. The payload already carries a per-port `mac_table` (the
+  shape UniFi switches use) for drivers that can read a forwarding table.
+  Possible workaround, not implemented: a static per-port list of client MACs
+  in the configuration. It would place stable wired clients (a PC, a NAS and
+  the VMs/containers behind it) correctly, but it is reported as a fact that
+  the bridge cannot verify, and goes stale when a cable moves.
+* No LLDP read from the switch (the uplink neighbour is configured, see
+  "Topology"), no packet counters: only link, speed, duplex, bytes in/out and
+  CRC errors.
 * Uptime shown is the bridge's uptime, not the switch's (not exposed by the
   allow-listed pages). A switch reboot is visible as counters going back down.
 * The switch name, firmware version and serial are not read; the controller

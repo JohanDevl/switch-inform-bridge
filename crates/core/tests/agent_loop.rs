@@ -148,6 +148,7 @@ fn agent(
             inform_url: url,
             inform_ip: "127.0.0.1".into(),
             uplink_port: 1,
+            uplink_neighbor: None,
         },
         hardware: backend.hardware(),
         cache,
@@ -197,6 +198,43 @@ async fn stale_cache_pauses_informs() {
     assert!(
         informs_with_empty_cache(Duration::from_secs(3600), Duration::from_millis(500)).await >= 1
     );
+}
+
+#[tokio::test]
+async fn the_agent_records_the_mac_its_key_was_issued_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/inform", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctrl = tokio::spawn(fake_controller(listener, seen.clone()));
+    let backend = CountingBackend {
+        reads: AtomicU32::new(0),
+        writes: AtomicU32::new(0),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = Arc::new(agent(
+        url,
+        &backend,
+        SnapshotCache::new(),
+        &dir,
+        Duration::from_secs(3600),
+    ));
+    let store = StateStore::new(dir.path().join("state.json"));
+    let (tx, rx) = watch::channel(false);
+    let h = tokio::spawn(a.clone().run(rx));
+    // The setparam answers the first inform; the state is saved right after.
+    for _ in 0..200 {
+        if store.load().unwrap().adopted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tx.send(true).unwrap();
+    h.await.unwrap();
+    ctrl.abort();
+    let st = store.load().unwrap();
+    assert!(st.adopted);
+    assert_eq!(st.mac, Some(a.identity.mac));
+    assert_eq!(st.issued_for_other_mac(a.identity.mac), None);
 }
 
 #[tokio::test]

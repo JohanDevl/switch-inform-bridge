@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use switch_inform_core::payload::UplinkNeighbor;
 use switch_inform_core::{Mac, SecretString};
 
 /// Environment variable holding the switch password (alternative to `password_file`).
@@ -94,6 +95,20 @@ pub struct InformCfg {
     pub uplink_port: u16,
     /// Adoption state file (holds the device key, created 0600).
     pub state_file: PathBuf,
+    /// Device on the other end of the uplink cable (optional), reported to
+    /// the controller as an LLDP neighbour of `uplink_port`.
+    pub uplink_neighbor: Option<UplinkNeighborCfg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UplinkNeighborCfg {
+    /// MAC of the upstream device, as shown for it in the controller.
+    pub chassis_mac: Mac,
+    /// 1-based port number of the upstream device the switch is plugged into.
+    pub port: u16,
+    /// LLDP port ID to report. Defaults to `Port <port>`, what UniFi devices send.
+    pub port_id: Option<String>,
 }
 
 fn default_hostname() -> String {
@@ -143,7 +158,26 @@ impl Config {
         if self.inform.uplink_port == 0 {
             bail!("inform.uplink_port is 1-based");
         }
+        if let Some(n) = &self.inform.uplink_neighbor {
+            if n.port == 0 {
+                bail!("inform.uplink_neighbor.port is 1-based");
+            }
+            if n.chassis_mac == self.inform.mac {
+                bail!("inform.uplink_neighbor.chassis_mac is the bridge's own MAC (inform.mac)");
+            }
+            if n.chassis_mac == Mac::default() {
+                bail!("inform.uplink_neighbor.chassis_mac must not be 00:00:00:00:00:00");
+            }
+        }
         Ok(())
+    }
+
+    /// The configured uplink neighbour, in the form the payload builder uses.
+    pub fn uplink_neighbor(&self) -> Option<UplinkNeighbor> {
+        self.inform
+            .uplink_neighbor
+            .as_ref()
+            .map(|n| UplinkNeighbor::new(n.chassis_mac, n.port, n.port_id.clone()))
     }
 
     pub fn poll_interval(&self) -> Duration {
@@ -183,6 +217,84 @@ mod tests {
         assert!(cfg.switch.host.starts_with("192.0.2."));
         assert!(cfg.inform.mac.is_locally_administered());
         assert_eq!(cfg.poll.interval_secs, 60);
+    }
+
+    /// The example with its commented `[inform.uplink_neighbor]` block enabled.
+    fn example_with_neighbor() -> String {
+        EXAMPLE
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest)
+                    if rest.starts_with("[inform.uplink_neighbor]")
+                        || rest.starts_with("chassis_mac")
+                        || rest.starts_with("port") =>
+                {
+                    rest
+                }
+                _ => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn no_uplink_neighbor_by_default() {
+        let cfg: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(cfg.inform.uplink_neighbor.is_none());
+        assert!(cfg.uplink_neighbor().is_none());
+    }
+
+    #[test]
+    fn example_uplink_neighbor_block_is_valid_and_documentation_only() {
+        let cfg: Config = toml::from_str(&example_with_neighbor()).unwrap();
+        cfg.validate().unwrap();
+        let n = cfg.uplink_neighbor().expect("block enabled");
+        // RFC 7042 documentation MAC range.
+        assert!(n.chassis_mac.to_string().starts_with("00:00:5e:00:53:"));
+        assert_eq!(n.port, 5);
+        assert_eq!(n.port_id, "Port 5");
+    }
+
+    #[test]
+    fn uplink_neighbor_port_id_defaults_to_port_n() {
+        let text = format!(
+            "{EXAMPLE}\n[inform.uplink_neighbor]\nchassis_mac = \"00:00:5e:00:53:fe\"\nport = 3\n"
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.uplink_neighbor().unwrap().port_id, "Port 3");
+    }
+
+    #[test]
+    fn invalid_uplink_neighbors_are_rejected() {
+        for (block, why) in [
+            ("chassis_mac = \"00:00:5e:00:53:fe\"\nport = 0", "port 0"),
+            ("chassis_mac = \"02:00:00:00:00:01\"\nport = 5", "own MAC"),
+            ("chassis_mac = \"00:00:00:00:00:00\"\nport = 5", "zero MAC"),
+        ] {
+            let text = format!("{EXAMPLE}\n[inform.uplink_neighbor]\n{block}\n");
+            let cfg: Config = toml::from_str(&text).unwrap();
+            assert!(cfg.validate().is_err(), "{why} accepted");
+        }
+        let text = format!(
+            "{EXAMPLE}\n[inform.uplink_neighbor]\nchassis_mac = \"00:00:5e:00:53:fe\"\nport = 5\nname = \"x\"\n"
+        );
+        assert!(
+            toml::from_str::<Config>(&text).is_err(),
+            "unknown keys are refused"
+        );
+        let text =
+            format!("{EXAMPLE}\n[inform.uplink_neighbor]\nchassis_mac = \"nope\"\nport = 5\n");
+        assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn the_switch_own_mac_is_accepted() {
+        // "Real MAC" mode: a universally administered address is valid.
+        let text = EXAMPLE.replace("mac = \"02:00:00:00:00:01\"", "mac = \"00:00:5e:00:53:01\"");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.inform.mac.is_locally_administered());
     }
 
     #[test]

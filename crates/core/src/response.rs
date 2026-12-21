@@ -248,9 +248,14 @@ mod tests {
             cipher: Cipher::Gcm,
             cfgversion: "x".into(),
             adopted: true,
+            mac: Some("02:00:00:00:00:01".parse().unwrap()),
         };
         let out = handle(&json!({"_type":"setdefault"}), &mut st);
         assert!(out.state_changed);
         assert!(!st.adopted && st.authkey.is_default() && st.cipher == Cipher::Cbc);
+        assert_eq!(
+            st.mac, None,
+            "a forgotten device may be adopted under any MAC"
+        );
     }
 }
