@@ -14,7 +14,7 @@ publish = false
 switch-inform-core = { path = "crates/core" }
 switch-inform-netgear-plus = { path = "crates/backend-netgear-plus" }
 
-aes = "0.8"
+aes = "0.9"
 cbc = { version = "0.1", features = ["std"] }
 aes-gcm = "0.10"
 flate2 = "1"
