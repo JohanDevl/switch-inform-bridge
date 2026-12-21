@@ -1,0 +1,51 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/).
+# Run: cargo deny --locked check advisories bans licenses sources
+
+[graph]
+# The targets the project ships: release binaries and images.
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+all-features = false
+
+[advisories]
+# RustSec advisory database. Vulnerabilities and unsound crates fail the
+# check; yanked crates too. Add an `ignore` entry only with a reason.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licences only (the project is MIT).
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "Unicode-3.0",
+  "Unlicense",
+  "BSL-1.0",
+  # webpki-roots (Mozilla's CA list as data).
+  "CDLA-Permissive-2.0",
+  # Weak, file-level copyleft; used unmodified, as a dependency.
+  "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies inside the workspace are not wildcards.
+allow-wildcard-paths = true
+# No OpenSSL: TLS is rustls (static musl binaries, no system libraries).
+deny = [{ name = "openssl-sys" }, { name = "openssl" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

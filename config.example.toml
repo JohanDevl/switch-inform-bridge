@@ -1,0 +1,53 @@
+# switch-inform-bridge example configuration.
+# All addresses below are documentation values (RFC 5737 / locally administered MAC).
+
+[switch]
+driver = "netgear-plus"          # the only driver shipped today
+model = "GS810EMX"               # GS810EMX (tested), GS110EMX / XS512EM (untested)
+host = "192.0.2.10"              # switch web UI, plain HTTP
+# Password: first line of this file (e.g. a Docker secret). If omitted, the
+# SIB_SWITCH_PASSWORD environment variable is used. Never put it in this file.
+password_file = "/run/secrets/switch_password"
+# Lab mode: uncomment to serve captured pages instead of contacting the switch.
+# fixtures_dir = "/fixtures/gs810emx"
+
+[poll]
+interval_secs = 60               # minimum 60: one web session per minute at most
+max_backoff_secs = 900           # back-off ceiling after failures
+stale_after_intervals = 5        # no good read for 5 intervals: stop informing (device shows offline)
+
+[inform]
+url = "http://192.0.2.1:8080/inform"   # your controller's inform URL
+# MAC presented to the controller. Recommended in production: the switch's own
+# MAC (printed on its label), e.g. "00:00:5e:00:53:01". A locally administered
+# MAC like the one below suits a lab, or an `ip` different from the switch's.
+# After changing it: delete state_file, forget the old device, adopt again.
+mac = "02:00:00:00:00:01"
+ip = "192.0.2.10"                      # IP shown in the controller (usually the switch's)
+hostname = "gs810emx"
+unifi_model = "auto"                   # or an explicit code, e.g. "USLP8P"
+uplink_port = 1
+state_file = "/data/state.json"        # adoption key, created with mode 0600
+
+# Optional: the device at the other end of the uplink cable, reported to the
+# controller as an LLDP neighbour of uplink_port so the topology draws the link.
+# [inform.uplink_neighbor]
+# chassis_mac = "00:00:5e:00:53:fe"    # MAC of the gateway/switch, as shown in the controller
+# port = 5                             # its port the switch is plugged into
+# port_mac = "00:00:5e:00:53:05"       # optional: MAC of that port (UniFi gateway: its port_table[].mac)
+# port_mac is sent as the LLDP port ID, like UniFi devices do; without it the
+# bridge sends "Port <port>" (or a free-form port_id, exclusive with port_mac).
+# The neighbour is declared, not read: if the switch's cable moves to another
+# port of the upstream device, update `port` here.
+
+# Optional: clients known to be plugged into a given switch port. The switch
+# has no MAC address table the bridge could read, so this list is DECLARATIVE:
+# each client is reported behind its port while that port has link, and the
+# bridge never checks it. Update it when a device is plugged into another port.
+# [[inform.static_clients]]
+# mac = "00:00:5e:00:53:21"            # the client's MAC
+# port = 3                             # switch port it is plugged into (never uplink_port)
+# name = "nas"                         # optional, for you only (never sent)
+# [[inform.static_clients]]
+# mac = "00:00:5e:00:53:22"
+# port = 4

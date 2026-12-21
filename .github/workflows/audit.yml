@@ -1,0 +1,34 @@
+name: audit
+
+# cargo-deny (deny.toml): RustSec advisories, licences, banned/duplicate
+# crates and sources, weekly, for new advisories against unchanged
+# dependencies (scheduled runs use the default branch). Every push and pull
+# request already runs the same check in ci.yml (job `cargo-deny`), which
+# gates the publish jobs.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-deny:
+    runs-on: netcup-netgear-unifi-bridge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny (pinned by SHA-256)
+        run: .github/scripts/install-cargo-deny.sh
+      - name: cargo deny check
+        run: cargo-deny --version && cargo-deny --locked check advisories bans licenses sources

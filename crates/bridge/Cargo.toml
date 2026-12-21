@@ -1,0 +1,31 @@
+[package]
+name = "switch-inform-bridge"
+description = "Shows a non-UniFi managed switch in a UniFi Network controller by speaking the inform protocol on its behalf (read-only)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "switch-inform-bridge"
+path = "src/main.rs"
+
+[dependencies]
+switch-inform-core.workspace = true
+switch-inform-netgear-plus.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

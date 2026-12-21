@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest an improvement.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what is missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: |
+        How it could work. Note that the bridge is read-only by design and
+        must keep the switch safety rules (allow-list, one login, at most one
+        read per minute).
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: UniFi Network version, gateway model, anything else useful.

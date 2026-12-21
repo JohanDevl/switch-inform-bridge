@@ -1,0 +1,6 @@
+# Allow-list: the image build only needs the Cargo workspace.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/**/target/

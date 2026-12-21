@@ -1,0 +1,133 @@
+<!DOCTYPE HTML>
+<html>
+<head>
+<title>Port Statistics</title>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+</head>
+<body onLoad="initTableCss();CheckVlanMngt('tbl1');">
+<form method="post" action="/iss/specific/interface_stats.html">
+<input type="hidden" name="Gambit" value="fixturetokenaaaaaaaaaaaaaaaaaaaaaaa">
+<input type="hidden" name="ClearCounters" value="">
+</form>
+
+<form method="post" action="/iss/specific/interface_stats.html">
+<table class="detailsAreaContainer">
+  <tr>
+	<td>
+		<table class="tableStyle">
+		  <tr><script>tbhdrTable('Port Statistics','portStatistics')</script></tr>
+		  <tr>
+		    <td class="paddingTableBody" colspan="2">
+		      <table class="tableStyle" id="tbl1" style="width:745px;">
+		        <tr>
+		          <td class="def_TH">Port</td>
+				  <td class="def_TH spacer30Percent">Bytes Received</td>
+				  <td class="def_TH spacer30Percent">Bytes Sent</td>
+				  <td class="def_TH spacer30Percent">CRC Error Packets</td>
+		        </tr>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">1 <span class="portLabel">uplink</span></td>
+
+				 <td class="def" sel="text">912345678901</td>
+
+				 <td class="def" sel="text">98765432109</td>
+
+				 <td class="def" sel="text">0</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">2</td>
+
+				 <td class="def" sel="text">123456</td>
+
+				 <td class="def" sel="text">654321</td>
+
+				 <td class="def" sel="text">0</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">3</td>
+
+				 <td class="def" sel="text">55555555555</td>
+
+				 <td class="def" sel="text">4444444444</td>
+
+				 <td class="def" sel="text">3</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">4</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">5</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">6</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">7</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">8</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+				 <td class="def" sel="text">0</td>
+
+		        <tr>
+				 <td class="def firstCol" sel="text">9<br>Media Streaming</td>
+
+				 <td class="def" sel="text">7777</td>
+
+				 <td class="def" sel="text">8888</td>
+
+				 <td class="def" sel="text">-</td>
+
+		        <tr>
+				 <th class="def firstCol">10&nbsp;(Gaming)</th>
+
+				 <td class="def" sel="text">1,000</td>
+
+				 <td class="def" sel="text">2000</td>
+
+				 <td class="def" sel="text">1</td>
+
+		      </table>
+		    </td>
+		  </tr>
+		</table>
+	</td>
+  </tr>
+</table>
+</form>
+<script>
+ var str = CreateButtons('button','Clear Counters','submitClearCounters()','btn_Clear','on');
+ str += CreateButtons('button','Refresh','refreshPortStatsForm()','btn_Refresh','on');
+ PaintButtons(str);
+ </script>
+ </body>
+ </html>
