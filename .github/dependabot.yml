@@ -1,6 +1,6 @@
 # Dependency updates, opened against develop (the integration branch), never
-# main. Grouped to keep the PR count low; each PR goes through ci.yml (and
-# audit.yml for Cargo changes) like any other.
+# main. Grouped to keep the PR count low; each PR goes through ci.yml (whose
+# cargo-deny job audits Cargo changes) like any other.
 version: 2
 updates:
   - package-ecosystem: cargo
