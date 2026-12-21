@@ -69,7 +69,7 @@ COPY --from=build /out/switch-inform-bridge /switch-inform-bridge
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS runtime
 ARG VERSION=dev
 ARG REVISION=unknown
-ARG SOURCE=https://github.com/JohanDevl/netgear-unifi-bridge
+ARG SOURCE=https://github.com/JohanDevl/switch-inform-bridge
 LABEL org.opencontainers.image.title="switch-inform-bridge" \
       org.opencontainers.image.description="Shows a non-UniFi managed switch in a UniFi Network controller by speaking the inform protocol on its behalf (read-only)." \
       org.opencontainers.image.licenses="MIT" \

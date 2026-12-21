@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/JohanDevl/netgear-unifi-bridge/security/advisories/new
+    url: https://github.com/JohanDevl/switch-inform-bridge/security/advisories/new
     about: Report security problems privately (see SECURITY.md).
