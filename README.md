@@ -232,6 +232,9 @@ port = 3
 * **Keep it up to date**: if you plug a device into another port, or remove
   it, edit the list and restart the bridge. Otherwise the controller keeps
   showing it behind the old port as long as that port has link.
+* A **wrongly declared** client (wrong MAC, or a device that is not plugged
+  into that port at all) is shown behind that port for as long as the port
+  has link, whatever is really connected to it: the bridge cannot tell.
 * Entries have the shape of a learnt entry on a UniFi switch (`mac`,
   `port_idx`, `vlan` = 1, `age` = 0, `static` = false, `uptime`). The
   controller attaches a client to the deepest device that reports it on a
@@ -257,7 +260,10 @@ measured between two real reads, and they never exceed a value actually read
 port is handled on its own:
 
 * a counter that goes **backwards** (switch reboot, counters cleared) is
-  reported as read, without a ramp, so that the controller sees the reset;
+  reported as read, without a ramp, so that the controller sees the reset.
+  If an earlier hold left the reported counter below the switch's, so that
+  the new value is still above what was last reported, it **holds** instead
+  (there is no decrease to show, and no spike);
 * a counter whose growth over the interval **exceeds the link capacity**
   (the switch rebooted and the counter already grew past its old value) has
   no usable delta: the reported counter **holds** its last value for that
