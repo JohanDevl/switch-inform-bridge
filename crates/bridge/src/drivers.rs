@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use switch_inform_core::{HardwareInfo, SwitchBackend};
-use switch_inform_netgear_plus::{
-    EmxModel, FixtureTransport, HttpTransport, Limits, NetgearPlusBackend, Transport,
-};
+use switch_inform_netgear_plus::{EmxModel, Limits, NetgearPlusBackend};
 use tracing::warn;
 
 use crate::config::Config;
@@ -45,25 +43,19 @@ pub fn build(cfg: &Config) -> Result<Driver> {
                     "this model is UNTESTED with this bridge"
                 );
             }
-            let (transport, password): (Arc<dyn Transport>, _) = match &cfg.switch.fixtures_dir {
+            let backend = Arc::new(match &cfg.switch.fixtures_dir {
                 Some(dir) => {
                     warn!(dir = %dir.display(), "LAB MODE: serving fixture pages, no switch is contacted");
-                    (
-                        Arc::new(FixtureTransport::new(dir)),
-                        switch_inform_core::SecretString::new("fixture".into()),
-                    )
+                    NetgearPlusBackend::fixtures(model, dir, Limits::default())
                 }
-                None => (
-                    Arc::new(HttpTransport::new(&cfg.switch.host).map_err(|e| anyhow!("{e}"))?),
+                None => NetgearPlusBackend::http(
+                    model,
                     cfg.password()?,
-                ),
-            };
-            let backend = Arc::new(NetgearPlusBackend::new(
-                model,
-                password,
-                transport,
-                Limits::default(),
-            ));
+                    &cfg.switch.host,
+                    Limits::default(),
+                )
+                .map_err(|e| anyhow!("{e}"))?,
+            });
             let b2 = backend.clone();
             Ok(Driver {
                 backend,

@@ -1,31 +1,34 @@
-//! HTTP transports. Every request goes through [`crate::guard::Guard`]; the
+//! HTTP transports. Every request is built and checked by
+//! [`crate::session::Session`] (allow-list, single POST, deadline); the
 //! transports themselves only know how to perform a GET or a form POST.
+//!
+//! Everything here is `pub(crate)`: no code outside this crate can build a
+//! [`Request`] or reach a transport, so the session guard cannot be bypassed.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
 /// Maximum body size we accept from the switch.
-pub const MAX_BODY: usize = 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Method {
+pub(crate) enum Method {
     Get,
     Post,
 }
 
 /// A request already validated by the guard.
 #[derive(Clone)]
-pub struct Request {
-    pub method: Method,
-    pub path: &'static str,
+pub(crate) struct Request {
+    pub(crate) method: Method,
+    pub(crate) path: &'static str,
     /// Query string pairs (GET) or form fields (POST).
-    pub params: Vec<(&'static str, String)>,
+    pub(crate) params: Vec<(&'static str, String)>,
     /// `gambitCookie` value, if logged in.
-    pub cookie: Option<String>,
-    pub timeout: Duration,
+    pub(crate) cookie: Option<String>,
+    pub(crate) timeout: Duration,
 }
 
 impl std::fmt::Debug for Request {
@@ -39,13 +42,13 @@ impl std::fmt::Debug for Request {
 }
 
 #[derive(Debug, Clone)]
-pub struct Response {
-    pub status: u16,
-    pub body: String,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) body: String,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum TransportError {
+pub(crate) enum TransportError {
     #[error("timeout")]
     Timeout,
     #[error("connection error: {0}")]
@@ -57,19 +60,19 @@ pub enum TransportError {
 }
 
 #[async_trait]
-pub trait Transport: Send + Sync {
+pub(crate) trait Transport: Send + Sync {
     async fn send(&self, req: &Request) -> Result<Response, TransportError>;
 }
 
 /// Real HTTP transport (plain HTTP, the EMx web UI has no TLS). Redirects are
 /// never followed: a redirect is returned as-is to the caller.
-pub struct HttpTransport {
+pub(crate) struct HttpTransport {
     base: String,
     client: reqwest::Client,
 }
 
 impl HttpTransport {
-    pub fn new(host: &str) -> Result<Self, TransportError> {
+    pub(crate) fn new(host: &str) -> Result<Self, TransportError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0) // one TCP connection per request, nothing kept open
@@ -134,30 +137,19 @@ fn map_err(e: reqwest::Error) -> TransportError {
 ///
 /// File names: `login.html` (GET /), `homepage.html` (POST /homepage.html),
 /// `port_settings.html`, `interface_stats.html`, `logout.html`.
-pub struct FixtureTransport {
+pub(crate) struct FixtureTransport {
     dir: PathBuf,
-    log: Mutex<Vec<(Method, &'static str)>>,
 }
 
 impl FixtureTransport {
-    pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self {
-            dir: dir.into(),
-            log: Mutex::new(Vec::new()),
-        }
-    }
-    /// Requests served so far.
-    pub fn requests(&self) -> Vec<(Method, &'static str)> {
-        self.log.lock().map(|l| l.clone()).unwrap_or_default()
+    pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
     }
 }
 
 #[async_trait]
 impl Transport for FixtureTransport {
     async fn send(&self, req: &Request) -> Result<Response, TransportError> {
-        if let Ok(mut l) = self.log.lock() {
-            l.push((req.method.clone(), req.path));
-        }
         let file = match req.path {
             "/" => "login.html",
             p => p.rsplit('/').next().unwrap_or(p),

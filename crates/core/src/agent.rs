@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::backend::HardwareInfo;
 use crate::codec;
@@ -22,6 +22,12 @@ use crate::state::{AdoptionState, StateStore};
 pub const DEFAULT_INFORM_INTERVAL: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_BACKOFF: Duration = Duration::from_secs(30);
+/// Delay before the immediate re-inform that follows a command
+/// (`setparam`, `upgrade`, `reboot`, `cmd`...). Long enough that a controller
+/// repeating a command cannot turn the loop into a fast ping-pong.
+pub const INFORM_NOW_DELAY: Duration = Duration::from_secs(3);
+/// After this many immediate re-informs in a row, use the normal interval.
+pub const MAX_INFORM_NOW_STREAK: u32 = 3;
 
 pub struct Agent {
     pub identity: DeviceIdentity,
@@ -29,6 +35,22 @@ pub struct Agent {
     pub cache: SnapshotCache,
     pub store: StateStore,
     pub started: Instant,
+    /// No inform is sent while the last successful switch read is older than
+    /// this: the controller then shows the device offline instead of a frozen
+    /// state (ports up, counters stuck).
+    pub stale_after: Duration,
+}
+
+/// Delay before the next inform. `streak` counts the immediate re-informs in
+/// a row and is reset by a normal reply.
+pub fn next_inform_delay(inform_now: bool, streak: &mut u32, interval: Duration) -> Duration {
+    if inform_now && *streak < MAX_INFORM_NOW_STREAK {
+        *streak += 1;
+        INFORM_NOW_DELAY.min(interval)
+    } else {
+        *streak = 0;
+        interval
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,9 +139,33 @@ impl Agent {
         let mut id = self.identity.clone();
         let mut interval = DEFAULT_INFORM_INTERVAL;
         let mut last_kind = String::new();
+        let mut now_streak = 0u32;
+        let mut paused = false;
         loop {
             if *shutdown.borrow() {
                 break;
+            }
+            if self.cache.is_stale(Instant::now(), self.stale_after).await {
+                if !paused {
+                    let last_error = self.cache.last_error().await;
+                    error!(
+                        stale_after_s = self.stale_after.as_secs(),
+                        last_error = ?last_error,
+                        "no successful switch read for too long: informs paused, \
+                         the controller will show the device offline"
+                    );
+                    paused = true;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(DEFAULT_INFORM_INTERVAL) => {}
+                    _ = shutdown.changed() => {}
+                }
+                continue;
+            }
+            if paused {
+                info!("switch read succeeded again: informs resumed");
+                paused = false;
+                last_kind.clear();
             }
             if id.inform_ip.is_empty() {
                 id.inform_ip = resolve_host_ip(&id.inform_url).await.unwrap_or_default();
@@ -135,21 +181,22 @@ impl Agent {
                     }
                     if out.state_changed {
                         if let Err(e) = self.store.save(&state) {
-                            warn!(error = %e, "cannot persist adoption state");
+                            error!(
+                                error = %e,
+                                "cannot persist adoption state: the device will not \
+                                 reconnect after a restart"
+                            );
                         }
                     }
                     if let Some(i) = out.interval {
                         interval = i;
                     }
-                    if out.inform_now {
-                        Duration::from_millis(500)
-                    } else {
-                        interval
-                    }
+                    next_inform_delay(out.inform_now, &mut now_streak, interval)
                 }
                 Err(e) => {
                     warn!(error = %e, "inform failed");
                     last_kind.clear();
+                    now_streak = 0;
                     // Re-resolve the controller address next time (it may have moved).
                     if self.identity.inform_ip.is_empty() {
                         id.inform_ip.clear();
@@ -199,6 +246,37 @@ pub async fn resolve_host_ip(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reinform_after_a_command_waits_and_cannot_ping_pong() {
+        let interval = Duration::from_secs(10);
+        let mut streak = 0;
+        // A controller repeating a command on every reply.
+        let delays: Vec<_> = (0..8)
+            .map(|_| next_inform_delay(true, &mut streak, interval))
+            .collect();
+        assert!(delays.iter().all(|d| *d >= INFORM_NOW_DELAY));
+        let fast = delays.iter().filter(|d| **d < interval).count();
+        // At most MAX_INFORM_NOW_STREAK quick re-informs per normal interval.
+        assert_eq!(
+            &delays[..4],
+            &[
+                INFORM_NOW_DELAY,
+                INFORM_NOW_DELAY,
+                INFORM_NOW_DELAY,
+                interval
+            ]
+        );
+        assert_eq!(fast, 6);
+        // A normal reply resets the streak.
+        let mut streak = 2;
+        assert_eq!(next_inform_delay(false, &mut streak, interval), interval);
+        assert_eq!(streak, 0);
+        // Never longer than the interval itself.
+        let mut streak = 0;
+        let short = Duration::from_secs(2);
+        assert_eq!(next_inform_delay(true, &mut streak, short), short);
+    }
 
     #[tokio::test]
     async fn host_ip_from_url() {

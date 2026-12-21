@@ -45,6 +45,11 @@ pub struct PollCfg {
     /// Upper bound of the back-off after failures.
     #[serde(default = "default_backoff")]
     pub max_backoff_secs: u64,
+    /// After this many read intervals without a successful read, informs are
+    /// paused (the controller shows the device offline) instead of reporting
+    /// a frozen state. Minimum 2.
+    #[serde(default = "default_stale_after")]
+    pub stale_after_intervals: u32,
 }
 
 fn default_interval() -> u64 {
@@ -53,12 +58,16 @@ fn default_interval() -> u64 {
 fn default_backoff() -> u64 {
     900
 }
+fn default_stale_after() -> u32 {
+    switch_inform_core::poller::DEFAULT_STALE_AFTER_INTERVALS
+}
 
 impl Default for PollCfg {
     fn default() -> Self {
         Self {
             interval_secs: default_interval(),
             max_backoff_secs: default_backoff(),
+            stale_after_intervals: default_stale_after(),
         }
     }
 }
@@ -127,6 +136,9 @@ impl Config {
         }
         if self.poll.interval_secs < 60 {
             bail!("poll.interval_secs must be >= 60 (the switch web UI is fragile)");
+        }
+        if self.poll.stale_after_intervals < 2 {
+            bail!("poll.stale_after_intervals must be >= 2");
         }
         if self.inform.uplink_port == 0 {
             bail!("inform.uplink_port is 1-based");

@@ -15,6 +15,10 @@ use crate::backend::{BackendError, SwitchBackend, SwitchSnapshot};
 /// Hard floor for the interval between two reads.
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Default number of read intervals without a successful read after which the
+/// cache is stale and the agent stops informing.
+pub const DEFAULT_STALE_AFTER_INTERVALS: u32 = 5;
+
 #[derive(Debug, Clone, Copy)]
 pub struct PollPolicy {
     interval: Duration,
@@ -33,6 +37,11 @@ impl PollPolicy {
     }
     pub fn interval(&self) -> Duration {
         self.interval
+    }
+    /// Age after which the cache is stale: `intervals` x the read interval
+    /// (at least 2 intervals, so that a single failed read never counts).
+    pub fn stale_after(&self, intervals: u32) -> Duration {
+        self.interval.saturating_mul(intervals.max(2))
     }
     /// Delay before the next read after `failures` consecutive failures
     /// (0 = last read succeeded). Doubles per failure, capped.
@@ -59,21 +68,44 @@ pub struct Cached {
 }
 
 /// Shared cache. Cheap to clone.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SnapshotCache {
     inner: Arc<RwLock<CacheInner>>,
 }
 
-#[derive(Default)]
 struct CacheInner {
     last: Option<Cached>,
     consecutive_failures: u32,
     last_error: Option<String>,
+    /// Creation of the cache: reference for staleness before the first read.
+    created: Instant,
+}
+
+impl Default for SnapshotCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SnapshotCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Arc::new(RwLock::new(CacheInner {
+                last: None,
+                consecutive_failures: 0,
+                last_error: None,
+                created: Instant::now(),
+            })),
+        }
+    }
+
+    /// True when the last successful read (or the creation of the cache, if
+    /// no read ever succeeded) is older than `max_age` at `now`. A stale cache
+    /// must not be reported to the controller as the current state.
+    pub async fn is_stale(&self, now: Instant, max_age: Duration) -> bool {
+        let g = self.inner.read().await;
+        let since = g.last.as_ref().map(|c| c.read_at).unwrap_or(g.created);
+        now.saturating_duration_since(since) > max_age
     }
 
     pub async fn get(&self) -> Option<Cached> {
@@ -298,6 +330,32 @@ mod tests {
         assert!(cache.get().await.is_none());
         tx.send(true).unwrap();
         h.await.unwrap();
+    }
+
+    #[test]
+    fn stale_after_counts_intervals_with_a_floor_of_two() {
+        let p = PollPolicy::new(Duration::from_secs(60), Duration::from_secs(900));
+        assert_eq!(p.stale_after(5), Duration::from_secs(300));
+        assert_eq!(p.stale_after(0), Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn cache_goes_stale_without_successful_reads() {
+        let max = Duration::from_secs(300);
+        let cache = SnapshotCache::new();
+        let t0 = Instant::now();
+        // No read yet: measured from the creation of the cache.
+        assert!(!cache.is_stale(t0, max).await);
+        assert!(cache.is_stale(t0 + Duration::from_secs(301), max).await);
+        cache.store(snap(1, 1), Duration::ZERO).await;
+        let t1 = Instant::now();
+        assert!(!cache.is_stale(t1 + Duration::from_secs(299), max).await);
+        // Failures do not refresh the cache.
+        cache.record_failure(&BackendError::LoginRefused).await;
+        assert!(cache.is_stale(t1 + Duration::from_secs(301), max).await);
+        // A new successful read does.
+        cache.store(snap(2, 2), Duration::ZERO).await;
+        assert!(!cache.is_stale(Instant::now(), max).await);
     }
 
     #[test]

@@ -227,10 +227,6 @@ impl Session {
         }
     }
 
-    pub fn logged_in(&self) -> bool {
-        self.token.is_some()
-    }
-
     pub async fn port_settings(&mut self) -> Result<String, BackendError> {
         self.get_ok(PATH_PORT_SETTINGS).await
     }
@@ -291,5 +287,114 @@ impl Drop for Session {
                 let _ = tokio::time::timeout(timeout, transport.send(&req)).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    //! Direct tests of the guards in `Session::check`: each refused request
+    //! must never reach the transport.
+
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::transport::FixtureTransport;
+
+    const FX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/gs810emx");
+
+    /// Serves the fixtures and records every request that reached it.
+    struct Recorder {
+        fixtures: FixtureTransport,
+        seen: Mutex<Vec<(Method, &'static str)>>,
+    }
+
+    #[async_trait]
+    impl Transport for Recorder {
+        async fn send(&self, req: &Request) -> Result<Response, TransportError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((req.method.clone(), req.path));
+            self.fixtures.send(req).await
+        }
+    }
+
+    fn session() -> (Arc<Recorder>, Session) {
+        let t = Arc::new(Recorder {
+            fixtures: FixtureTransport::new(FX),
+            seen: Mutex::new(Vec::new()),
+        });
+        let s = Session::new(t.clone(), Limits::default());
+        (t, s)
+    }
+
+    fn seen(t: &Recorder) -> Vec<(Method, &'static str)> {
+        t.seen.lock().unwrap().clone()
+    }
+
+    fn pw() -> SecretString {
+        SecretString::new("fixture".into())
+    }
+
+    #[tokio::test]
+    async fn second_post_is_refused_before_the_network() {
+        let (t, mut s) = session();
+        let (rand, _) = s.login_page().await.unwrap();
+        s.login(&pw(), &rand).await.unwrap();
+        let err = s.login(&pw(), &rand).await.unwrap_err();
+        assert!(matches!(err, BackendError::Guard(ref m) if m.contains("second POST")));
+        let posts = seen(&t)
+            .into_iter()
+            .filter(|(m, _)| *m == Method::Post)
+            .count();
+        assert_eq!(posts, 1);
+        assert_eq!(s.posts, 1);
+        s.finish().await;
+    }
+
+    #[tokio::test]
+    async fn path_outside_the_allow_list_is_refused() {
+        let (t, mut s) = session();
+        let err = s
+            .send(Method::Get, "/iss/specific/reboot.html", Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Guard(ref m) if m.contains("not allow-listed")));
+        // An allow-listed path with the wrong method is refused too.
+        assert!(matches!(
+            s.send(Method::Post, PATH_PORT_SETTINGS, Vec::new()).await,
+            Err(BackendError::Guard(_))
+        ));
+        assert!(matches!(
+            s.send(Method::Get, PATH_LOGIN, Vec::new()).await,
+            Err(BackendError::Guard(_))
+        ));
+        assert!(seen(&t).is_empty());
+        // The allow-list is checked first: the refused POST was not counted.
+        assert_eq!(s.posts, 0);
+        s.finish().await;
+    }
+
+    #[tokio::test]
+    async fn closed_session_refuses_every_request() {
+        let (t, mut s) = session();
+        // `finish` consumes the session; this flag is the second line of
+        // defence for any future code path that keeps a closed session around.
+        s.finished = true;
+        assert!(matches!(
+            s.port_settings().await,
+            Err(BackendError::Guard(ref m)) if m.contains("closed")
+        ));
+        assert!(matches!(
+            s.send(Method::Get, PATH_LOGOUT, Vec::new()).await,
+            Err(BackendError::Guard(_))
+        ));
+        assert!(matches!(
+            s.login(&pw(), "0").await,
+            Err(BackendError::Guard(_))
+        ));
+        assert!(seen(&t).is_empty());
     }
 }

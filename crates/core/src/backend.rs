@@ -1,11 +1,11 @@
 //! The driver interface every switch family implements.
 //!
 //! A backend *describes* the hardware (port count, media, maximum speed per
-//! port) and *reads* its live state. Write operations exist on the trait so the
-//! shape of a future "step 2" is fixed, but they all default to
-//! [`BackendError::Unsupported`] and the bridge never calls them unless the
-//! backend advertises the capability **and** the operator enabled writes. In
-//! this release no backend implements any of them.
+//! port) and *reads* its live state. Write operations exist on the trait only
+//! so the shape of a future "step 2" is fixed: they all default to
+//! [`BackendError::Unsupported`], no backend implements them and nothing in the
+//! bridge calls them. There is no configuration switch to enable writes; adding
+//! one is part of the step 2 design and review.
 
 use std::time::SystemTime;
 

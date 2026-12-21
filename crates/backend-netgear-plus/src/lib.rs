@@ -3,16 +3,19 @@
 //! A read is one short web session: `GET /` (login page, `rand`), one
 //! `POST /homepage.html` (login), `GET port_settings.html`,
 //! `GET interface_stats.html`, then `GET logout.html`, always. See
-//! [`session`] for the safety rules. This crate contains no code able to change
-//! a setting on the switch.
+//! `src/session.rs` for the safety rules. The session and transport modules
+//! are private: callers only get [`NetgearPlusBackend`], so no request can be
+//! built outside the guarded session. This crate contains no code able to
+//! change a setting on the switch.
 //!
 //! Tested hardware: GS810EMX firmware 1.7.1.3. GS110EMX and XS512EM share the
 //! web UI according to `py-netgear-plus` but are **untested**.
 
 pub mod crypt;
 pub mod parse;
-pub mod session;
-pub mod transport;
+// Private: requests can only be built by `Session`, behind its guard.
+mod session;
+mod transport;
 
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
@@ -27,8 +30,8 @@ use switch_inform_core::{
 use tracing::{info, warn};
 
 use session::Session;
-pub use session::{Limits, SessionReport};
-pub use transport::{FixtureTransport, HttpTransport, Transport};
+pub use session::{Limits, LogoutReport, RequestLog, SessionReport};
+use transport::{FixtureTransport, HttpTransport, Transport};
 
 /// Supported models of the EMx family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +104,29 @@ pub struct NetgearPlusBackend {
 }
 
 impl NetgearPlusBackend {
-    pub fn new(
+    /// Backend reading a real switch over HTTP at `host` (bare IP or name).
+    pub fn http(
+        model: EmxModel,
+        password: SecretString,
+        host: &str,
+        limits: Limits,
+    ) -> Result<Self, BackendError> {
+        let t = HttpTransport::new(host)
+            .map_err(|e| BackendError::Unreachable(format!("cannot build HTTP client: {e}")))?;
+        Ok(Self::new(model, password, Arc::new(t), limits))
+    }
+
+    /// Lab backend serving the anonymised pages of `dir`; no switch is contacted.
+    pub fn fixtures(model: EmxModel, dir: impl Into<std::path::PathBuf>, limits: Limits) -> Self {
+        Self::new(
+            model,
+            SecretString::new("fixture".into()),
+            Arc::new(FixtureTransport::new(dir)),
+            limits,
+        )
+    }
+
+    pub(crate) fn new(
         model: EmxModel,
         password: SecretString,
         transport: Arc<dyn Transport>,

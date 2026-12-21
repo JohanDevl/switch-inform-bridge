@@ -93,6 +93,35 @@ impl StateStore {
         })
     }
 
+    /// Fail unless the state file can be written: creates the directory if
+    /// needed, then creates and removes a probe file next to the state file
+    /// (the same operations as [`StateStore::save`]). Called at startup so that
+    /// an unwritable volume stops the bridge instead of silently losing the
+    /// device key after adoption.
+    pub fn check_writable(&self) -> Result<(), StateError> {
+        let io = |source| StateError::Io {
+            path: self.path.clone(),
+            source,
+        };
+        let dir = match self.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(dir).map_err(io)?;
+        let probe = self.path.with_extension("probe");
+        let res = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&probe)
+            .and_then(|mut f| f.write_all(b"probe"));
+        let _ = fs::remove_file(&probe);
+        res.map_err(|source| StateError::Io {
+            path: probe.clone(),
+            source,
+        })
+    }
+
     /// Atomically replace the state file (temp file 0600 + rename).
     pub fn save(&self, s: &AdoptionState) -> Result<(), StateError> {
         let io = |source| StateError::Io {
@@ -169,6 +198,45 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn writable_directory_passes_the_startup_check_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("sub/state.json"));
+        store.check_writable().unwrap();
+        assert!(dir.path().join("sub").is_dir());
+        assert_eq!(fs::read_dir(dir.path().join("sub")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unusable_state_directory_fails_the_startup_check() {
+        // The "directory" is a regular file: fails for every user, root included.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        let err = StateStore::new(file.join("state.json"))
+            .check_writable()
+            .unwrap_err();
+        assert!(matches!(err, StateError::Io { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_state_directory_fails_the_startup_check() {
+        use std::os::unix::fs::PermissionsExt;
+        // Same situation as a volume owned by root:root 755 seen by uid 65532.
+        let dir = tempfile::tempdir().unwrap();
+        let ro = dir.path().join("ro");
+        fs::create_dir(&ro).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        // root ignores directory permissions: only meaningful as a non-root user.
+        let root = fs::write(ro.join("t"), b"").is_ok();
+        let res = StateStore::new(ro.join("state.json")).check_writable();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        if !root {
+            assert!(matches!(res, Err(StateError::Io { .. })));
         }
     }
 

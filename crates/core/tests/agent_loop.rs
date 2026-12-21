@@ -131,6 +131,74 @@ async fn fake_controller(listener: TcpListener, seen: Arc<Mutex<Vec<(Cipher, Val
     }
 }
 
+fn agent(
+    url: String,
+    backend: &CountingBackend,
+    cache: SnapshotCache,
+    dir: &tempfile::TempDir,
+    stale_after: Duration,
+) -> Agent {
+    Agent {
+        identity: DeviceIdentity {
+            mac: "02:00:00:00:00:01".parse().unwrap(),
+            ip: "192.0.2.10".into(),
+            hostname: "test".into(),
+            model: models::by_code("USLP8P").unwrap(),
+            firmware: "1.0.0".into(),
+            inform_url: url,
+            inform_ip: "127.0.0.1".into(),
+            uplink_port: 1,
+        },
+        hardware: backend.hardware(),
+        cache,
+        store: StateStore::new(dir.path().join("state.json")),
+        started: Instant::now(),
+        stale_after,
+    }
+}
+
+/// Run the agent loop for `run_for` with a cache that never gets a successful
+/// read, and return how many informs reached the controller.
+async fn informs_with_empty_cache(stale_after: Duration, run_for: Duration) -> usize {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/inform", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctrl = tokio::spawn(fake_controller(listener, seen.clone()));
+    let backend = CountingBackend {
+        reads: AtomicU32::new(0),
+        writes: AtomicU32::new(0),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = Arc::new(agent(
+        url,
+        &backend,
+        SnapshotCache::new(),
+        &dir,
+        stale_after,
+    ));
+    let (tx, rx) = watch::channel(false);
+    let h = tokio::spawn(a.run(rx));
+    tokio::time::sleep(run_for).await;
+    tx.send(true).unwrap();
+    h.await.unwrap();
+    ctrl.abort();
+    let n = seen.lock().unwrap().len();
+    n
+}
+
+#[tokio::test]
+async fn stale_cache_pauses_informs() {
+    // No successful read within `stale_after`: nothing is reported.
+    assert_eq!(
+        informs_with_empty_cache(Duration::ZERO, Duration::from_millis(500)).await,
+        0
+    );
+    // Control: same setup inside the freshness window informs right away.
+    assert!(
+        informs_with_empty_cache(Duration::from_secs(3600), Duration::from_millis(500)).await >= 1
+    );
+}
+
 #[tokio::test]
 async fn adoption_then_many_informs_use_cache_only() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -159,23 +227,13 @@ async fn adoption_then_many_informs_use_cache_only() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let store = StateStore::new(dir.path().join("state.json"));
-    let agent = Agent {
-        identity: DeviceIdentity {
-            mac: "02:00:00:00:00:01".parse().unwrap(),
-            ip: "192.0.2.10".into(),
-            hostname: "test".into(),
-            model: models::by_code("USLP8P").unwrap(),
-            firmware: "1.0.0".into(),
-            inform_url: url,
-            inform_ip: "127.0.0.1".into(),
-            uplink_port: 1,
-        },
-        hardware: backend.hardware(),
-        cache: cache.clone(),
-        store,
-        started: Instant::now(),
-    };
+    let agent = agent(
+        url,
+        &backend,
+        cache.clone(),
+        &dir,
+        Duration::from_secs(3600),
+    );
     let client = reqwest::Client::new();
     let mut state = agent.store.load().unwrap();
     for _ in 0..20 {

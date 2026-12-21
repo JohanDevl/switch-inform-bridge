@@ -26,10 +26,10 @@ contains no code able to change a setting on the switch.
   example replaying an expired session token). The bridge is built around this:
   an allow-list of five requests, one login per session, a hard deadline, and a
   logout on every path. Do not loosen these limits.
-* **One session at a time.** While the bridge reads the switch (about 3 s per
-  read), you cannot log in to its web UI, and if you are logged in, the
-  bridge's read fails (it backs off and retries later). Do not run two tools
-  that read the same switch.
+* **One session at a time.** While the bridge reads the switch (about 4.3 s
+  per read on a GS810EMX, logout included), you cannot log in to its web UI,
+  and if you are logged in, the bridge's read fails (it backs off and retries
+  later). Do not run two tools that read the same switch.
 * **Conservative interval.** The default (and minimum) is one read per minute.
   Informs to the controller are answered from a cache and never trigger a read.
 * Models other than the GS810EMX are **untested**.
@@ -59,7 +59,10 @@ contains no code able to change a setting on the switch.
 * **Cache** (`crates/core/src/poller.rs`): a single task reads the switch at
   the configured interval (minimum 60 s, exponential back-off up to 15 min on
   failures) and keeps the last snapshot. Byte rates are computed from two
-  consecutive snapshots.
+  consecutive snapshots. If no read has succeeded for
+  `poll.stale_after_intervals` intervals (default 5, i.e. 5 minutes), the
+  bridge **stops informing** until a read succeeds again: the controller shows
+  the device offline rather than a frozen state (ports up, counters stuck).
 
 ### Impersonated UniFi model
 
@@ -97,6 +100,7 @@ password_file = "/run/secrets/switch_password"   # or env SIB_SWITCH_PASSWORD
 [poll]
 interval_secs = 60                     # minimum 60
 max_backoff_secs = 900
+stale_after_intervals = 5              # no good read for 5 intervals: stop informing
 
 [inform]
 url = "http://192.0.2.1:8080/inform"   # controller inform URL
@@ -130,17 +134,56 @@ switch-inform-bridge --config config.toml run        # the daemon (default)
 ```sh
 docker build -t switch-inform-bridge .
 docker run -d --name switch-inform-bridge --restart unless-stopped \
+  --stop-timeout 30 \
   -v "$PWD/config.toml:/config/config.toml:ro" \
   -v "$PWD/switch_password:/run/secrets/switch_password:ro" \
   -v switch-inform-bridge-data:/data \
   switch-inform-bridge
 ```
 
+With Compose:
+
+```yaml
+services:
+  switch-inform-bridge:
+    image: switch-inform-bridge
+    restart: unless-stopped
+    stop_grace_period: 30s
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - ./switch_password:/run/secrets/switch_password:ro
+      - switch-inform-bridge-data:/data
+volumes:
+  switch-inform-bridge-data:
+```
+
 `switch_password` is a file readable only by you (mode `0600`) holding the
 web UI password, or a Docker/Compose secret. The image is distroless
 (`gcr.io/distroless/cc-debian12:nonroot`, about 45 MB), runs as a non-root user
-and needs no capability. It must reach the switch (HTTP, port 80) and the
-controller (inform port, 8080 by default).
+(uid/gid **65532**) and needs no capability. It must reach the switch (HTTP,
+port 80) and the controller (inform port, 8080 by default).
+
+* **State directory (`/data`).** It holds the device key received at
+  adoption; if it is lost, the device cannot reconnect after a restart until
+  it is forgotten in the controller. A **named volume** (as above) is
+  initialised from the image and already belongs to 65532. A **bind mount**
+  (e.g. a Synology shared folder) is not: create the directory and give it to
+  the bridge's user first:
+
+  ```sh
+  mkdir -p /volume1/docker/switch-inform-bridge/data
+  sudo chown 65532:65532 /volume1/docker/switch-inform-bridge/data
+  # then: -v /volume1/docker/switch-inform-bridge/data:/data
+  ```
+
+  The bridge checks at startup that it can write there and **refuses to
+  start** otherwise, with a message pointing to this `chown`.
+* **Stop timeout (30 s).** On `SIGTERM` the bridge lets a switch session in
+  progress finish and log out. The worst case (read hitting its 8 s deadline,
+  then the logout and its timeout) is about 17 s, more than Docker's default
+  10 s before `SIGKILL`: set `--stop-timeout 30` / `stop_grace_period: 30s`,
+  otherwise a stop during a read can leave the switch's web session open
+  until it times out on the switch.
 
 ### Adoption
 
@@ -150,8 +193,8 @@ controller (inform port, 8080 by default).
    key; the bridge stores it in `state_file` and switches to AES-GCM.
 3. The device becomes **Online** with its ports, speeds and counters.
 
-Stopping the bridge (SIGTERM) lets any switch session in progress finish and
-log out before exiting.
+Stopping the bridge (SIGTERM, or Ctrl-C during `read-once`) lets any switch
+session in progress finish and log out before exiting.
 
 ## Rolling back
 

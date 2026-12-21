@@ -14,6 +14,7 @@ password_file = "/run/secrets/switch_password"
 [poll]
 interval_secs = 60               # minimum 60: one web session per minute at most
 max_backoff_secs = 900           # back-off ceiling after failures
+stale_after_intervals = 5        # no good read for 5 intervals: stop informing (device shows offline)
 
 [inform]
 url = "http://192.0.2.1:8080/inform"   # your controller's inform URL
