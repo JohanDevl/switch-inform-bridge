@@ -183,9 +183,9 @@ docker run -d --name switch-inform-bridge --restart unless-stopped \
 ```
 
 The image is distroless (`gcr.io/distroless/static-debian12:nonroot`, about
-11 MB, no shell) with a static binary, runs as a non-root user (uid/gid
-**65532**) and needs no capability. It must reach the switch (HTTP, port 80)
-and the controller (inform port, 8080 by default).
+10 MB, under 4 MB to download, no shell) with a static binary, runs as a
+non-root user (uid/gid **65532**) and needs no capability. It must reach the
+switch (HTTP, port 80) and the controller (inform port, 8080 by default).
 
 * **State directory (`/data`).** It holds the device key received at
   adoption; if it is lost, the device cannot reconnect after a restart until
