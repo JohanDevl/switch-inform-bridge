@@ -34,7 +34,9 @@ state_file = "/data/state.json"        # adoption key, created with mode 0600
 # [inform.uplink_neighbor]
 # chassis_mac = "00:00:5e:00:53:fe"    # MAC of the gateway/switch, as shown in the controller
 # port = 5                             # its port the switch is plugged into
-# port_id = "Port 5"                   # optional, defaults to "Port <port>"
+# port_mac = "00:00:5e:00:53:05"       # optional: MAC of that port (UniFi gateway: its port_table[].mac)
+# port_mac is sent as the LLDP port ID, like UniFi devices do; without it the
+# bridge sends "Port <port>" (or a free-form port_id, exclusive with port_mac).
 # The neighbour is declared, not read: if the switch's cable moves to another
 # port of the upstream device, update `port` here.
 

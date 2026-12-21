@@ -120,7 +120,7 @@ state_file = "/data/state.json"
 [inform.uplink_neighbor]               # optional, recommended (see "Topology")
 chassis_mac = "00:00:5e:00:53:fe"      # MAC of the upstream device, as shown in the controller
 port = 5                               # its port the switch is plugged into
-# port_id = "Port 5"                   # LLDP port ID, defaults to "Port <port>"
+port_mac = "00:00:5e:00:53:05"         # optional: MAC of that port (LLDP port ID), see "Topology"
 
 # [[inform.static_clients]]            # optional, repeatable (see "Clients behind the switch")
 # mac = "00:00:5e:00:53:21"
@@ -178,14 +178,34 @@ The NETGEAR switch's web UI exposes no LLDP neighbours, so the bridge reports
 the one you configure in `[inform.uplink_neighbor]`, on `uplink_port`, the way
 a UniFi switch does:
 
-* `lldp_table`: `chassis_id` = `chassis_mac`, `port_id` = `Port <port>`,
-  `local_port_idx` = `uplink_port`;
-* `last_uplink`: `uplink_mac`, `uplink_remote_port`.
+* `lldp_table`: `chassis_id` = `chassis_mac`, `port_id` = `port_mac` (or
+  `Port <port>`), `local_port_idx` = `uplink_port`;
+* `last_uplink`: `uplink_mac`, `uplink_remote_port`;
+* an entry for `chassis_mac` in the uplink port's `mac_table` (and in the
+  device-level `mac_table`): the address a switch learns from its upstream
+  device.
 
-It is only reported while `uplink_port` has link, like a real neighbour. In a
-UniFi Network 10.6 lab the controller then sets the device's uplink to
-`uplink_source: "lldp_uplink"` with `uplink_mac` = the configured MAC, and
-draws the edge in the topology.
+All three are only reported while `uplink_port` has link, like a real
+neighbour. In a UniFi Network 10.6 lab the controller then sets the device's
+uplink to `uplink_source: "lldp_uplink"` with `uplink_mac` = the configured
+MAC, and draws the edge in the topology.
+
+**Remote port number** (`uplink.uplink_remote_port`, the edge's
+`uplinkPortNumber`). Network 10.6 does not take it from the bridge's
+`port_id`, nor from `last_uplink`. It takes it from the upstream device:
+either from that device's own LLDP table (filled by the LLDP frames UniFi
+switches and APs send, which the bridge cannot emit for the switch), or by
+finding the upstream device in the uplink
+port's `mac_table`, then this switch in the upstream device's
+`downlink_table`, the port where it sees the switch's MAC. That is why the
+bridge reports `chassis_mac` on the uplink port, and why "Which MAC" above
+recommends the switch's real MAC: the gateway sees that one on its port. In
+a 10.6 lab, a child bridge reported by its parent on port 3 gets
+`uplink_remote_port: 3` and `uplinkPortNumber: 3`; without either half, the
+port stays unknown (`uplinkPortNumber: 0`). `port_mac` (the upstream port's
+MAC, e.g. the gateway's `port_table[].mac` for that port) makes the LLDP row
+look like a UniFi device's; `port` stays the port number reported in
+`last_uplink`.
 
 Without it, the controller only learns the uplink from the gateway's own
 forwarding table. The switch itself sends very little traffic (the bridge,

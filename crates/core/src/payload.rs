@@ -54,8 +54,10 @@ pub struct UplinkNeighbor {
     pub chassis_mac: Mac,
     /// 1-based port number on the upstream device.
     pub port: u16,
-    /// LLDP port ID text. UniFi devices send `Port N`, which the controller
-    /// turns into the uplink's remote port number.
+    /// LLDP port ID. UniFi devices send the MAC address of the upstream port
+    /// (e.g. the gateway's `port_table[].mac`); `Port N` when none is
+    /// configured. Network 10.6 does not take the remote port number from it
+    /// (see `effective_mac_table`).
     pub port_id: String,
 }
 
@@ -288,15 +290,35 @@ pub fn build(
     status
 }
 
-/// Forwarding table to report: what the backend read, plus each declared
-/// client whose port was up at the last successful read (and that the
-/// backend did not already report). Before any read, nothing is reported.
+/// Forwarding table to report: what the backend read, plus
+/// * the uplink neighbour, on the uplink port, while that port is up;
+/// * each declared client whose port was up at the last successful read;
+///
+/// skipping any address the backend already reported. Before any read,
+/// nothing is reported.
+///
+/// A switch learns its upstream device's MAC on its uplink port, and Network
+/// 10.6 relies on that entry for the uplink's remote port: it finds the
+/// upstream device in the uplink port's `mac_table`, then takes
+/// `uplink_remote_port` from that device's own `downlink_table` (the port
+/// where the upstream device sees this switch). UniFi switches can also get
+/// it from the upstream device's LLDP table, which a switch sending no LLDP
+/// never reaches.
 fn effective_mac_table(id: &DeviceIdentity, cached: Option<&Cached>) -> Vec<MacEntry> {
     let Some(c) = cached else {
         return Vec::new();
     };
     let mut out = c.snapshot.mac_table.clone();
     let port_up = |idx: u16| c.snapshot.ports.iter().any(|p| p.index == idx && p.up);
+    if let Some(n) = &id.uplink_neighbor {
+        if port_up(id.uplink_port) && !out.iter().any(|m| m.mac == n.chassis_mac) {
+            out.push(MacEntry {
+                mac: n.chassis_mac,
+                port: id.uplink_port,
+                vlan: STATIC_CLIENT_VLAN,
+            });
+        }
+    }
     for s in &id.static_clients {
         if s.port == id.uplink_port || !port_up(s.port) || out.iter().any(|m| m.mac == s.mac) {
             continue;
@@ -590,6 +612,125 @@ mod tests {
         assert!(v.get("last_uplink").is_none());
         let v = build(&with_neighbor(), &hw(), &AdoptionState::default(), None, 0);
         assert_eq!(v["lldp_table"], json!([]));
+    }
+
+    fn macs_of(rows: &Value) -> Vec<(String, u64)> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["mac"].as_str().unwrap().to_string(),
+                    m["port_idx"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uplink_neighbor_is_learnt_on_the_uplink_port_while_it_is_up() {
+        // with_neighbor(): uplink port 2, neighbour 02:00:00:00:00:fe.
+        let c = cached(vec![port(1, true), port(2, true)], vec![]);
+        let v = build(&with_neighbor(), &hw(), &adopted(), Some(&c), 77);
+        let entry = json!({
+            "mac": "02:00:00:00:00:fe",
+            "port_idx": 2,
+            "vlan": 1,
+            "age": 0,
+            "static": false,
+            "uptime": 77,
+        });
+        assert_eq!(v["port_table"][1]["mac_table"], json!([entry.clone()]));
+        assert_eq!(v["port_table"][1]["mac_table_count"], 1);
+        assert_eq!(v["mac_table"], json!([entry]));
+        assert_eq!(v["port_table"][0]["mac_table"], json!([]));
+
+        // Uplink port down (or not read yet): no neighbour, like a real switch.
+        let c = cached(vec![port(1, true), port(2, false)], vec![]);
+        let v = build(&with_neighbor(), &hw(), &adopted(), Some(&c), 77);
+        assert_eq!(v["mac_table"], json!([]));
+        let v = build(&with_neighbor(), &hw(), &AdoptionState::default(), None, 0);
+        assert_eq!(v["mac_table"], json!([]));
+
+        // Without a configured neighbour, the uplink port reports nothing.
+        let c = cached(vec![port(1, true), port(2, true)], vec![]);
+        let v = build(&id(), &hw(), &adopted(), Some(&c), 77);
+        assert_eq!(v["mac_table"], json!([]));
+    }
+
+    #[test]
+    fn uplink_neighbor_already_read_by_the_backend_is_not_duplicated() {
+        let read = MacEntry {
+            mac: "02:00:00:00:00:fe".parse().unwrap(),
+            port: 2,
+            vlan: 10,
+        };
+        let ident = DeviceIdentity {
+            static_clients: vec![sc("02:00:00:00:20:01", 3)],
+            ..with_neighbor()
+        };
+        let c = cached(
+            vec![port(1, true), port(2, true), port(3, true)],
+            vec![read],
+        );
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 10);
+        assert_eq!(
+            macs_of(&v["mac_table"]),
+            [
+                ("02:00:00:00:00:fe".to_string(), 2),
+                ("02:00:00:00:20:01".to_string(), 3)
+            ]
+        );
+        assert_eq!(v["mac_table"][0]["vlan"], 10, "the read entry wins");
+    }
+
+    #[test]
+    fn neighbor_port_mac_is_reported_as_lldp_port_id() {
+        let mut ident = with_neighbor();
+        ident.uplink_neighbor = Some(UplinkNeighbor::new(
+            "02:00:00:00:00:fe".parse().unwrap(),
+            5,
+            Some("02:00:00:00:00:f5".into()),
+        ));
+        let c = cached(vec![port(2, true)], vec![]);
+        let v = build(&ident, &hw(), &adopted(), Some(&c), 10);
+        assert_eq!(v["lldp_table"][0]["port_id"], "02:00:00:00:00:f5");
+        assert_eq!(v["lldp_table"][0]["chassis_id"], "02:00:00:00:00:fe");
+        assert_eq!(v["lldp_table"][0]["local_port_idx"], 2);
+        assert_eq!(v["last_uplink"]["uplink_remote_port"], 5);
+    }
+
+    #[test]
+    fn uplink_counters_are_the_smoothed_counters_of_the_uplink_port() {
+        // Mid-ramp: the uplink port was read at 1_000/2_000 then 61_000/122_000
+        // bytes, 60 s apart, and the read was 30 s ago. The ramped counters are
+        // about halfway; the uplink interface and the device summary must
+        // carry exactly the port row's values, never the raw read (which would
+        // bring the spike back).
+        let mut p2 = port(2, true);
+        p2.rx_bytes = 61_000;
+        p2.tx_bytes = 122_000;
+        let mut c = cached(vec![port(1, true), p2], vec![]);
+        c.ramp_from = vec![[None, None], [Some(1_000), Some(2_000)]];
+        c.ramp_span = Duration::from_secs(60);
+        c.read_at = Instant::now() - Duration::from_secs(30);
+        let v = build(&with_neighbor(), &hw(), &adopted(), Some(&c), 10);
+        let row = &v["port_table"][1];
+        assert_eq!(row["is_uplink"], true);
+        let (rx, tx) = (
+            row["rx_bytes"].as_u64().unwrap(),
+            row["tx_bytes"].as_u64().unwrap(),
+        );
+        assert!((30_000..61_000).contains(&rx), "ramped rx {rx}");
+        assert!((60_000..122_000).contains(&tx), "ramped tx {tx}");
+        let ifr = &v["if_table"][0];
+        assert_eq!(ifr["name"], v["uplink"]);
+        assert_eq!(ifr["rx_bytes"], rx);
+        assert_eq!(ifr["tx_bytes"], tx);
+        // Device summary, seen from the clients.
+        assert_eq!(v["tx_bytes"], rx);
+        assert_eq!(v["rx_bytes"], tx);
+        assert_eq!(v["bytes"], rx + tx);
     }
 
     #[test]

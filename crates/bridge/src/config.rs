@@ -136,8 +136,22 @@ pub struct UplinkNeighborCfg {
     pub chassis_mac: Mac,
     /// 1-based port number of the upstream device the switch is plugged into.
     pub port: u16,
-    /// LLDP port ID to report. Defaults to `Port <port>`, what UniFi devices send.
+    /// MAC address of that port on the upstream device (a UniFi gateway
+    /// lists it in its `port_table[].mac`). Sent as the LLDP port ID, the way
+    /// UniFi devices report their upstream port. Exclusive with `port_id`.
+    pub port_mac: Option<Mac>,
+    /// Free-form LLDP port ID to report instead. Defaults to `Port <port>`.
     pub port_id: Option<String>,
+}
+
+impl UplinkNeighborCfg {
+    /// LLDP port ID to report: `port_mac`, else `port_id`, else (later)
+    /// `Port <port>`.
+    fn reported_port_id(&self) -> Option<String> {
+        self.port_mac
+            .map(|m| m.to_string())
+            .or_else(|| self.port_id.clone())
+    }
 }
 
 fn default_hostname() -> String {
@@ -199,6 +213,17 @@ impl Config {
             }
             if n.chassis_mac.is_multicast() {
                 bail!("inform.uplink_neighbor.chassis_mac must be a unicast MAC (not multicast/broadcast)");
+            }
+            if let Some(m) = n.port_mac {
+                if n.port_id.is_some() {
+                    bail!("inform.uplink_neighbor: set port_mac or port_id, not both");
+                }
+                if m == Mac::default() || m.is_multicast() {
+                    bail!("inform.uplink_neighbor.port_mac must be a unicast MAC");
+                }
+                if m == self.inform.mac {
+                    bail!("inform.uplink_neighbor.port_mac is the bridge's own MAC (inform.mac)");
+                }
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -268,7 +293,7 @@ impl Config {
         self.inform
             .uplink_neighbor
             .as_ref()
-            .map(|n| UplinkNeighbor::new(n.chassis_mac, n.port, n.port_id.clone()))
+            .map(|n| UplinkNeighbor::new(n.chassis_mac, n.port, n.reported_port_id()))
     }
 
     pub fn poll_interval(&self) -> Duration {
@@ -513,7 +538,8 @@ mod tests {
         // RFC 7042 documentation MAC range.
         assert!(n.chassis_mac.to_string().starts_with("00:00:5e:00:53:"));
         assert_eq!(n.port, 5);
-        assert_eq!(n.port_id, "Port 5");
+        // port_mac, sent as the LLDP port ID; documentation range too.
+        assert_eq!(n.port_id, "00:00:5e:00:53:05");
     }
 
     #[test]
@@ -524,6 +550,45 @@ mod tests {
         let cfg: Config = toml::from_str(&text).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.uplink_neighbor().unwrap().port_id, "Port 3");
+    }
+
+    fn neighbor(lines: &str) -> String {
+        format!("{EXAMPLE}\n[inform.uplink_neighbor]\nchassis_mac = \"00:00:5e:00:53:fe\"\nport = 5\n{lines}\n")
+    }
+
+    #[test]
+    fn uplink_neighbor_port_mac_is_sent_as_port_id() {
+        // Any accepted spelling, reported in the controller's lower-case form.
+        let cfg: Config = toml::from_str(&neighbor("port_mac = \"00-00-5E-00-53-05\"")).unwrap();
+        cfg.validate().unwrap();
+        let n = cfg.uplink_neighbor().unwrap();
+        assert_eq!(n.port_id, "00:00:5e:00:53:05");
+        assert_eq!(n.port, 5);
+        // Existing configurations keep working: free-form port_id.
+        let cfg: Config = toml::from_str(&neighbor("port_id = \"eth4\"")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.uplink_neighbor().unwrap().port_id, "eth4");
+    }
+
+    #[test]
+    fn invalid_uplink_neighbor_port_macs_are_rejected() {
+        for (lines, why) in [
+            (
+                "port_mac = \"00:00:5e:00:53:05\"\nport_id = \"Port 5\"",
+                "both port_mac and port_id",
+            ),
+            ("port_mac = \"00:00:00:00:00:00\"", "zero MAC"),
+            ("port_mac = \"ff:ff:ff:ff:ff:ff\"", "broadcast MAC"),
+            ("port_mac = \"01:00:5e:00:00:01\"", "multicast MAC"),
+            ("port_mac = \"02:00:00:00:00:01\"", "own MAC"),
+        ] {
+            let cfg: Config = toml::from_str(&neighbor(lines)).unwrap();
+            assert!(cfg.validate().is_err(), "{why} accepted");
+        }
+        assert!(
+            toml::from_str::<Config>(&neighbor("port_mac = \"Port 5\"")).is_err(),
+            "port_mac must parse as a MAC"
+        );
     }
 
     #[test]
