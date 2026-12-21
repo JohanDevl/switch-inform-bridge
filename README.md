@@ -101,6 +101,7 @@ sequenceDiagram
             A->>UC: inform (status built from the cache)
             UC-->>A: noop, or setparam / upgrade / cmd...
             Note over A: setparam: keys and cfgversion kept,<br/>config logged, NOT applied.<br/>After a command: re-inform after 3 s
+            Note over A,UC: inform failed: retry after 30 s
         end
     end
 ```
@@ -306,7 +307,7 @@ stateDiagram-v2
     Startup --> Pending : no state_file, or not adopted
     Startup --> Adopted : state_file adopted for inform.mac
     Pending --> Pending : inform with the factory key (AES-CBC)
-    Pending --> Adopted : Adopt, then setparam with the device key
+    Pending --> Adopted : Adopt, then setparam delivering the device key
     Adopted --> Adopted : noop, or setparam (logged, not applied)
     Adopted --> Pending : setdefault (device forgotten)
 
@@ -321,7 +322,9 @@ stateDiagram-v2
 The key, the cipher (`use_aes_gcm`) and the MAC they were issued for are saved
 to `state_file` as soon as they arrive, so a restart goes straight back to
 **Online**. After any command (`setparam`, `upgrade`, `cmd`...) the bridge
-informs again after 3 s instead of waiting for the next interval.
+informs again after 3 s instead of waiting for the next interval (at most 3
+times in a row, then the normal interval applies). After a failed inform it
+waits 30 s before trying again.
 
 Stopping the bridge (SIGTERM, or Ctrl-C during `read-once`) lets any switch
 session in progress finish and log out before exiting.
