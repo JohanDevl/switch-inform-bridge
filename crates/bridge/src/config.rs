@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use switch_inform_core::payload::UplinkNeighbor;
-use switch_inform_core::{Mac, SecretString};
+use switch_inform_core::payload::{StaticClient, UplinkNeighbor};
+use switch_inform_core::{HardwareInfo, Mac, SecretString};
 
 /// Environment variable holding the switch password (alternative to `password_file`).
 pub const PASSWORD_ENV: &str = "SIB_SWITCH_PASSWORD";
@@ -98,6 +98,35 @@ pub struct InformCfg {
     /// Device on the other end of the uplink cable (optional), reported to
     /// the controller as an LLDP neighbour of `uplink_port`.
     pub uplink_neighbor: Option<UplinkNeighborCfg>,
+    /// Clients known to be plugged into a given port (optional). The switch
+    /// cannot read its MAC table: this list is declarative, see README.
+    #[serde(default)]
+    pub static_clients: Vec<StaticClientCfg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticClientCfg {
+    /// MAC of the client.
+    pub mac: Mac,
+    /// 1-based switch port the client is plugged into (not the uplink port).
+    pub port: u16,
+    /// Free text for the reader of the configuration; never sent.
+    pub name: Option<String>,
+}
+
+impl StaticClientCfg {
+    fn label(&self) -> String {
+        match self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            Some(n) => format!("{} ({n})", self.mac),
+            None => self.mac.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,8 +197,70 @@ impl Config {
             if n.chassis_mac == Mac::default() {
                 bail!("inform.uplink_neighbor.chassis_mac must not be 00:00:00:00:00:00");
             }
+            if n.chassis_mac.is_multicast() {
+                bail!("inform.uplink_neighbor.chassis_mac must be a unicast MAC (not multicast/broadcast)");
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for c in &self.inform.static_clients {
+            let who = c.label();
+            if c.mac == Mac::default() || c.mac.is_multicast() {
+                bail!("inform.static_clients: {who} is not a unicast MAC");
+            }
+            if c.mac == self.inform.mac {
+                bail!("inform.static_clients: {who} is the bridge's own MAC (inform.mac)");
+            }
+            if self
+                .inform
+                .uplink_neighbor
+                .as_ref()
+                .is_some_and(|n| n.chassis_mac == c.mac)
+            {
+                bail!("inform.static_clients: {who} is the uplink neighbour (upstream device)");
+            }
+            if c.port == 0 {
+                bail!("inform.static_clients: {who}: port is 1-based");
+            }
+            if c.port == self.inform.uplink_port {
+                bail!(
+                    "inform.static_clients: {who} is on uplink_port {}: clients upstream \
+                     of the switch must not be declared behind it",
+                    c.port
+                );
+            }
+            if !seen.insert(c.mac) {
+                bail!("inform.static_clients: {who} is declared more than once");
+            }
         }
         Ok(())
+    }
+
+    /// Checks that need the switch's port layout (no I/O): every declared
+    /// client must sit on a port the switch has.
+    pub fn validate_hardware(&self, hw: &HardwareInfo) -> Result<()> {
+        for c in &self.inform.static_clients {
+            if !hw.ports.iter().any(|p| p.index == c.port) {
+                bail!(
+                    "inform.static_clients: {}: port {} does not exist on this switch ({} ports)",
+                    c.label(),
+                    c.port,
+                    hw.port_count()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The declared clients, in the form the payload builder uses.
+    pub fn static_clients(&self) -> Vec<StaticClient> {
+        self.inform
+            .static_clients
+            .iter()
+            .map(|c| StaticClient {
+                mac: c.mac,
+                port: c.port,
+            })
+            .collect()
     }
 
     /// The configured uplink neighbour, in the form the payload builder uses.
@@ -219,22 +310,192 @@ mod tests {
         assert_eq!(cfg.poll.interval_secs, 60);
     }
 
-    /// The example with its commented `[inform.uplink_neighbor]` block enabled.
-    fn example_with_neighbor() -> String {
+    /// The example with the commented block starting at `header` enabled: from
+    /// that line to the next blank line, commented TOML lines (`key = ...`,
+    /// `[table]`) are uncommented; prose comments stay.
+    fn example_with_block(header: &str) -> String {
+        let mut on = false;
         EXAMPLE
             .lines()
-            .map(|l| match l.strip_prefix("# ") {
-                Some(rest)
-                    if rest.starts_with("[inform.uplink_neighbor]")
-                        || rest.starts_with("chassis_mac")
-                        || rest.starts_with("port") =>
-                {
-                    rest
+            .map(|l| {
+                if l.strip_prefix("# ").is_some_and(|r| r.starts_with(header)) {
+                    on = true;
+                } else if l.trim().is_empty() {
+                    on = false;
                 }
-                _ => l,
+                match l.strip_prefix("# ") {
+                    Some(rest) if on && is_toml_line(rest) => rest,
+                    _ => l,
+                }
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn is_toml_line(s: &str) -> bool {
+        s.starts_with('[')
+            || s.split_once(" =").is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            })
+    }
+
+    fn example_with_neighbor() -> String {
+        example_with_block("[inform.uplink_neighbor]")
+    }
+
+    fn with_clients(blocks: &[&str]) -> String {
+        let mut t = EXAMPLE.to_string();
+        for b in blocks {
+            t.push_str("\n[[inform.static_clients]]\n");
+            t.push_str(b);
+            t.push('\n');
+        }
+        t
+    }
+
+    fn hw10() -> HardwareInfo {
+        use switch_inform_core::{PortMedia, PortSpec};
+        HardwareInfo {
+            vendor: "t".into(),
+            model: "t".into(),
+            poe: false,
+            ports: (1..=10)
+                .map(|index| PortSpec {
+                    index,
+                    media: PortMedia::Copper,
+                    max_speed_mbps: 1000,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn no_static_clients_by_default() {
+        let cfg: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(cfg.inform.static_clients.is_empty());
+        assert!(cfg.static_clients().is_empty());
+        cfg.validate_hardware(&hw10()).unwrap();
+    }
+
+    #[test]
+    fn example_static_clients_block_is_valid_and_documentation_only() {
+        let text = example_with_block("[[inform.static_clients]]");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        cfg.validate_hardware(&hw10()).unwrap();
+        assert!(
+            cfg.inform.uplink_neighbor.is_none(),
+            "only that block enabled"
+        );
+        let c = cfg.static_clients();
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].port, c[1].port), (3, 4));
+        assert_eq!(cfg.inform.static_clients[0].name.as_deref(), Some("nas"));
+        // RFC 7042 documentation MAC range only.
+        assert!(c
+            .iter()
+            .all(|c| c.mac.to_string().starts_with("00:00:5e:00:53:")));
+        // Both optional blocks together are valid too.
+        let both = example_with_neighbor();
+        let both = both.replace(
+            "# [[inform.static_clients]]\n# mac = \"00:00:5e:00:53:21\"",
+            "[[inform.static_clients]]\nmac = \"00:00:5e:00:53:21\"",
+        );
+        let both = both.replacen("# port = 3 ", "port = 3 ", 1);
+        let cfg: Config = toml::from_str(&both).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.inform.uplink_neighbor.is_some());
+        assert_eq!(cfg.static_clients().len(), 1);
+    }
+
+    #[test]
+    fn valid_static_clients_several_on_one_port() {
+        let text = with_clients(&[
+            "mac = \"00:00:5e:00:53:21\"\nport = 3",
+            "mac = \"00-00-5E-00-53-22\"\nport = 3\nname = \"vm\"",
+            "mac = \"02:00:00:00:20:01\"\nport = 10",
+        ]);
+        let cfg: Config = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        cfg.validate_hardware(&hw10()).unwrap();
+        let c = cfg.static_clients();
+        assert_eq!(c[1].mac.to_string(), "00:00:5e:00:53:22");
+        assert_eq!(c[2].port, 10);
+    }
+
+    #[test]
+    fn invalid_static_clients_are_rejected() {
+        let neighbor =
+            "\n[inform.uplink_neighbor]\nchassis_mac = \"00:00:5e:00:53:fe\"\nport = 5\n";
+        for (blocks, extra, why) in [
+            (vec!["mac = \"00:00:5e:00:53:21\"\nport = 0"], "", "port 0"),
+            (
+                vec!["mac = \"00:00:5e:00:53:21\"\nport = 1"],
+                "",
+                "uplink port",
+            ),
+            (
+                vec!["mac = \"00:00:00:00:00:00\"\nport = 3"],
+                "",
+                "zero MAC",
+            ),
+            (
+                vec!["mac = \"ff:ff:ff:ff:ff:ff\"\nport = 3"],
+                "",
+                "broadcast",
+            ),
+            (
+                vec!["mac = \"01:00:5e:00:00:01\"\nport = 3"],
+                "",
+                "multicast",
+            ),
+            (vec!["mac = \"02:00:00:00:00:01\"\nport = 3"], "", "own MAC"),
+            (
+                vec!["mac = \"00:00:5e:00:53:fe\"\nport = 3"],
+                neighbor,
+                "uplink neighbour",
+            ),
+            (
+                vec![
+                    "mac = \"00:00:5e:00:53:21\"\nport = 3",
+                    "mac = \"00:00:5E:00:53:21\"\nport = 4",
+                ],
+                "",
+                "duplicate MAC",
+            ),
+        ] {
+            let text = format!("{}{extra}", with_clients(&blocks));
+            let cfg: Config = toml::from_str(&text).unwrap();
+            assert!(cfg.validate().is_err(), "{why} accepted");
+        }
+        // Port beyond the switch's layout: refused by the hardware check.
+        let cfg: Config =
+            toml::from_str(&with_clients(&["mac = \"00:00:5e:00:53:21\"\nport = 11"])).unwrap();
+        cfg.validate().unwrap();
+        let err = cfg.validate_hardware(&hw10()).unwrap_err().to_string();
+        assert!(err.contains("port 11 does not exist"), "{err}");
+        // Malformed MAC, missing port, unknown key: refused by the parser.
+        for block in [
+            "mac = \"00:00:5e:00:53\"\nport = 3",
+            "mac = \"nope\"\nport = 3",
+            "mac = \"00:00:5e:00:53:21\"",
+            "mac = \"00:00:5e:00:53:21\"\nport = 3\nvlan = 2",
+        ] {
+            assert!(
+                toml::from_str::<Config>(&with_clients(&[block])).is_err(),
+                "{block:?} parsed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_name_appears_in_errors_only() {
+        let cfg: Config = toml::from_str(&with_clients(&[
+            "mac = \"00:00:5e:00:53:21\"\nport = 1\nname = \"nas\"",
+        ]))
+        .unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("00:00:5e:00:53:21 (nas)"), "{err}");
     }
 
     #[test]
@@ -271,6 +532,14 @@ mod tests {
             ("chassis_mac = \"00:00:5e:00:53:fe\"\nport = 0", "port 0"),
             ("chassis_mac = \"02:00:00:00:00:01\"\nport = 5", "own MAC"),
             ("chassis_mac = \"00:00:00:00:00:00\"\nport = 5", "zero MAC"),
+            (
+                "chassis_mac = \"ff:ff:ff:ff:ff:ff\"\nport = 5",
+                "broadcast MAC",
+            ),
+            (
+                "chassis_mac = \"01:80:c2:00:00:0e\"\nport = 5",
+                "multicast MAC",
+            ),
         ] {
             let text = format!("{EXAMPLE}\n[inform.uplink_neighbor]\n{block}\n");
             let cfg: Config = toml::from_str(&text).unwrap();

@@ -43,6 +43,18 @@ impl AdoptionState {
     pub fn issued_for_other_mac(&self, mac: Mac) -> Option<Mac> {
         self.mac.filter(|m| self.adopted && *m != mac)
     }
+
+    /// An adopted state written before the `mac` field existed has no MAC:
+    /// record the current one, so that a later change of `inform.mac` is
+    /// caught. Returns true when the state changed and must be saved.
+    pub fn record_missing_mac(&mut self, mac: Mac) -> bool {
+        if self.adopted && self.mac.is_none() {
+            self.mac = Some(mac);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -299,6 +311,25 @@ mod tests {
         // A state that is not adopted carries no key worth keeping.
         s.adopted = false;
         assert_eq!(s.issued_for_other_mac(b), None);
+    }
+
+    #[test]
+    fn a_missing_mac_is_recorded_only_for_an_adopted_state() {
+        let a: Mac = "02:00:00:00:00:01".parse().unwrap();
+        let b: Mac = "02:00:00:00:00:02".parse().unwrap();
+        let mut legacy = AdoptionState {
+            adopted: true,
+            ..Default::default()
+        };
+        assert!(legacy.record_missing_mac(a));
+        assert_eq!(legacy.mac, Some(a));
+        // Already recorded: never overwritten.
+        assert!(!legacy.record_missing_mac(b));
+        assert_eq!(legacy.mac, Some(a));
+        // Factory-default state: nothing to record.
+        let mut fresh = AdoptionState::default();
+        assert!(!fresh.record_missing_mac(a));
+        assert_eq!(fresh.mac, None);
     }
 
     #[test]

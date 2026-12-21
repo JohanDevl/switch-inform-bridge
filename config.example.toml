@@ -35,3 +35,17 @@ state_file = "/data/state.json"        # adoption key, created with mode 0600
 # chassis_mac = "00:00:5e:00:53:fe"    # MAC of the gateway/switch, as shown in the controller
 # port = 5                             # its port the switch is plugged into
 # port_id = "Port 5"                   # optional, defaults to "Port <port>"
+# The neighbour is declared, not read: if the switch's cable moves to another
+# port of the upstream device, update `port` here.
+
+# Optional: clients known to be plugged into a given switch port. The switch
+# has no MAC address table the bridge could read, so this list is DECLARATIVE:
+# each client is reported behind its port while that port has link, and the
+# bridge never checks it. Update it when a device is plugged into another port.
+# [[inform.static_clients]]
+# mac = "00:00:5e:00:53:21"            # the client's MAC
+# port = 3                             # switch port it is plugged into (never uplink_port)
+# name = "nas"                         # optional, for you only (never sent)
+# [[inform.static_clients]]
+# mac = "00:00:5e:00:53:22"
+# port = 4
