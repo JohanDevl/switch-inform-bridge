@@ -17,7 +17,8 @@ this first.
 * Keep a pull request to one topic. Describe what changes, why, and how you
   checked it (commands run, lab used); say what you could not test.
 * CI must be green: `cargo fmt`, `cargo clippy -D warnings`, the tests, the
-  MSRV check (`rust-version` in `Cargo.toml`) and the multi-arch image build.
+  MSRV check (`rust-version` in `Cargo.toml`), `cargo-deny` (`deny.toml`)
+  and the multi-arch image build.
 * Add an entry under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for
   user-visible changes (not for tests or CI-only changes).
 * Use **documentation values only** in code, tests, fixtures, docs and
@@ -46,11 +47,13 @@ never against someone else's hardware.
 1. On `develop` (through a pull request): bump `[workspace.package] version`
    in `Cargo.toml`, move the `Unreleased` entries of `CHANGELOG.md` into a
    dated `## [X.Y.Z] - YYYY-MM-DD` section.
-2. Open the pull request `develop` -> `main`. CI checks the source branch,
-   that tag `vX.Y.Z` does not exist yet and that the CHANGELOG section exists.
+2. Open the pull request `develop` -> `main`. CI (`release-pr`) checks the
+   source branch, that tag `vX.Y.Z` does not exist yet and that the CHANGELOG
+   section exists and is dated. It also runs when a pull request is
+   retargeted to `main`.
 3. Merge it. CI on `main` creates the tag, the GitHub Release with the static
    binaries and checksums, and pushes the `X.Y.Z`, `X.Y`, `latest` and `main`
-   images.
+   images, all built from scratch in a throwaway builder.
 
 By contributing, you agree that your contributions are licensed under the
 [MIT License](LICENSE).

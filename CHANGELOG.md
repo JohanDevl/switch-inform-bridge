@@ -7,8 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 While the version is `0.y.z`, a minor bump may change the configuration format.
 
 <!-- The CI publishes the section whose heading matches the version in
-     Cargo.toml as the GitHub Release notes. Replace "Unreleased" with the
-     release date in the release PR (develop -> main). -->
+     Cargo.toml as the GitHub Release notes. Before the release PR
+     (develop -> main), date that section on develop, through a pull request
+     (`## [X.Y.Z] - YYYY-MM-DD`): CI refuses to release an undated one. -->
 
 ## [Unreleased]
 
@@ -31,7 +32,7 @@ NETGEAR GS810EMX since 2026-12-21.
   back-off. Reads port link, speed, duplex, byte counters and CRC errors. (#1)
 - Impersonated UniFi model chosen from the port layout through a table
   (`USLP8P` for the GS810EMX), and a reported firmware version that the
-  controller does not offer to upgrade. (#1)
+  controller (UniFi Network 10.6) does not offer to upgrade. (#1)
 - `run`, `check` and `read-once` commands; lab mode on captured, anonymised
   pages (`switch.fixtures_dir`). (#1)
 - `[inform.uplink_neighbor]`: a declared upstream device, reported as the
@@ -51,7 +52,7 @@ NETGEAR GS810EMX since 2026-12-21.
   to start if `inform.mac` no longer matches it. (#3, #4)
 - Container image: distroless static, non-root (uid 65532), `/data` owned by
   that user so a named volume is writable; the bridge checks at start-up that
-  it can write its state. (#1)
+  it can write its state. (#1, #8)
 - Release pipeline: multi-arch image (`linux/amd64`, `linux/arm64`,
   cross-compiled) on GHCR, static musl release binaries with SHA-256
   checksums, and a GitHub Release per version, all published by CI from

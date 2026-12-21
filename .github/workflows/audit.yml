@@ -1,16 +1,12 @@
 name: audit
 
 # cargo-deny (deny.toml): RustSec advisories, licences, banned/duplicate
-# crates and sources. On dependency changes, and weekly for new advisories
-# against unchanged dependencies (scheduled runs use the default branch).
+# crates and sources, weekly, for new advisories against unchanged
+# dependencies (scheduled runs use the default branch). Every push and pull
+# request already runs the same check in ci.yml (job `cargo-deny`), which
+# gates the publish jobs.
 
 on:
-  push:
-    branches: [main, develop]
-    paths: [Cargo.toml, Cargo.lock, "crates/*/Cargo.toml", deny.toml, .github/workflows/audit.yml]
-  pull_request:
-    branches: [develop, main]
-    paths: [Cargo.toml, Cargo.lock, "crates/*/Cargo.toml", deny.toml, .github/workflows/audit.yml]
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -19,15 +15,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: audit-${{ github.event.pull_request.number || github.ref }}
+  group: audit-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # Official release binary, pinned by version and SHA-256 (GitHub release
-  # asset digest), downloaded per run into the job's temp directory.
-  CARGO_DENY_VERSION: 0.22.3
-  CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
 
 jobs:
   cargo-deny:
@@ -36,14 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install cargo-deny ${{ env.CARGO_DENY_VERSION }}
-        run: |
-          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
-          cd "$RUNNER_TEMP"
-          curl -fsSL -o "$name.tar.gz" \
-            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
-          echo "$CARGO_DENY_SHA256  $name.tar.gz" | sha256sum -c -
-          tar -xzf "$name.tar.gz"
-          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Install cargo-deny (pinned by SHA-256)
+        run: .github/scripts/install-cargo-deny.sh
       - name: cargo deny check
         run: cargo-deny --version && cargo-deny --locked check advisories bans licenses sources

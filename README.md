@@ -183,7 +183,7 @@ docker run -d --name switch-inform-bridge --restart unless-stopped \
 ```
 
 The image is distroless (`gcr.io/distroless/static-debian12:nonroot`, about
-15 MB, no shell) with a static binary, runs as a non-root user (uid/gid
+11 MB, no shell) with a static binary, runs as a non-root user (uid/gid
 **65532**) and needs no capability. It must reach the switch (HTTP, port 80)
 and the controller (inform port, 8080 by default).
 
@@ -666,9 +666,12 @@ changes are listed in [CHANGELOG.md](CHANGELOG.md). While the version is
 
 * Work happens on `feat/…` or `fix/…` branches, merged into **`develop`**
   through pull requests with green CI.
-* **`main`** only moves through a release pull request `develop` -> `main`
-  (CI rejects any other source). A release PR bumps the version and dates its
-  `CHANGELOG.md` section.
+* A release starts on `develop`, through a pull request: it bumps the version
+  and dates its `CHANGELOG.md` section (`## [X.Y.Z] - YYYY-MM-DD`).
+* **`main`** only moves through a release pull request `develop` -> `main`.
+  CI rejects any other source, a version whose tag already exists, and an
+  undated CHANGELOG section, including when an existing pull request is
+  retargeted to `main`.
 * On a push to `main` whose version has no tag yet, CI creates the annotated
   tag `vX.Y.Z` and the GitHub Release (notes from `CHANGELOG.md`, static
   binaries for `x86_64` and `aarch64` with SHA-256), and pushes the images. A
