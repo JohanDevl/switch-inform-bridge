@@ -1,0 +1,26 @@
+# switch-inform-bridge example configuration.
+# All addresses below are documentation values (RFC 5737 / locally administered MAC).
+
+[switch]
+driver = "netgear-plus"          # the only driver shipped today
+model = "GS810EMX"               # GS810EMX (tested), GS110EMX / XS512EM (untested)
+host = "192.0.2.10"              # switch web UI, plain HTTP
+# Password: first line of this file (e.g. a Docker secret). If omitted, the
+# SIB_SWITCH_PASSWORD environment variable is used. Never put it in this file.
+password_file = "/run/secrets/switch_password"
+# Lab mode: uncomment to serve captured pages instead of contacting the switch.
+# fixtures_dir = "/fixtures/gs810emx"
+
+[poll]
+interval_secs = 60               # minimum 60: one web session per minute at most
+max_backoff_secs = 900           # back-off ceiling after failures
+stale_after_intervals = 5        # no good read for 5 intervals: stop informing (device shows offline)
+
+[inform]
+url = "http://192.0.2.1:8080/inform"   # your controller's inform URL
+mac = "02:00:00:00:00:01"              # MAC presented to the controller (locally administered)
+ip = "192.0.2.10"                      # IP shown in the controller (usually the switch's)
+hostname = "gs810emx"
+unifi_model = "auto"                   # or an explicit code, e.g. "USLP8P"
+uplink_port = 1
+state_file = "/data/state.json"        # adoption key, created with mode 0600

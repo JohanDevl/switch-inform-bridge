@@ -1,0 +1,28 @@
+[package]
+name = "switch-inform-netgear-plus"
+description = "Read-only backend for NETGEAR Smart Managed Plus switches (EMx family: GS810EMX, GS110EMX, XS512EM)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+switch-inform-core.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+md-5.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+scraper.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
