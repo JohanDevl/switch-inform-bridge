@@ -227,7 +227,8 @@ port = 3
   the device-level `mac_table`) **only while its port was up at the last
   successful read**. When the port goes down, the client disappears from the
   table at the next inform; before the first successful read nothing is
-  reported.
+  reported. The controller then keeps listing the client for a few minutes
+  (its own expiry: about 6 to 11 minutes in a Network 10.6 lab).
 * **Keep it up to date**: if you plug a device into another port, or remove
   it, edit the list and restart the bridge. Otherwise the controller keeps
   showing it behind the old port as long as that port has link.
