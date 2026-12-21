@@ -121,7 +121,8 @@ pub enum Cipher {
 /// Encode a JSON payload with a random IV.
 pub fn encode(json: &[u8], mac: Mac, key: &AuthKey, cipher: Cipher) -> Result<Vec<u8>, CodecError> {
     let mut iv = [0u8; 16];
-    rand::Rng::fill(&mut rand::thread_rng(), &mut iv);
+    // Thread-local CSPRNG seeded from the OS (rand 0.10: `thread_rng()` is `rng()`).
+    rand::fill(&mut iv);
     encode_with_iv(json, mac, key, cipher, iv)
 }
 

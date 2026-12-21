@@ -17,6 +17,12 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 - The repository is renamed `switch-inform-bridge` (was `netgear-unifi-bridge`),
   matching the binary and image names. Old URLs redirect.
+- Dependencies: `rand` 0.10 (inform IVs still come from the OS-seeded
+  thread-local CSPRNG), `toml` 1.2 (the configuration file may now use
+  TOML 1.1 syntax, such as multi-line inline tables), `scraper` 0.29 (NETGEAR
+  page parsing, same results on the fixtures). `rand` 0.8 and the old `phf`
+  crates leave the dependency tree. `aes` stays on 0.8 with `cbc` 0.1 and
+  `aes-gcm` 0.10: the 0.9 line needs Rust 1.89, above the 1.88 MSRV.
 
 ## [0.1.0] - 2026-12-21
 
