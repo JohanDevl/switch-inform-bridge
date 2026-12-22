@@ -13,6 +13,11 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
+Maintenance release, and the first one with a public repository. The switch
+and controller behaviour is unchanged.
+
 ### Changed
 
 - The repository is renamed `switch-inform-bridge` (was `netgear-unifi-bridge`),
@@ -22,7 +27,12 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
   TOML 1.1 syntax, such as multi-line inline tables), `scraper` 0.29 (NETGEAR
   page parsing, same results on the fixtures). `rand` 0.8 and the old `phf`
   crates leave the dependency tree. `aes` stays on 0.8 with `cbc` 0.1 and
-  `aes-gcm` 0.10: the 0.9 line needs Rust 1.89, above the 1.88 MSRV.
+  `aes-gcm` 0.10: the 0.9 line needs Rust 1.89, above the 1.88 MSRV. (#17)
+- Dependencies: `md-5` 0.11 (NETGEAR login hash, same output on the test
+  vectors, non-ASCII passwords included) and `thiserror` 2. (#19, #21, #23)
+- README: ten Mermaid diagrams (architecture, switch session, adoption,
+  topology, traffic rates and more). (#18, #22)
+- Images and binaries are now built on GitHub-hosted runners.
 
 ## [0.1.0] - 2026-12-21
 
@@ -82,5 +92,6 @@ NETGEAR GS810EMX since 2026-12-21.
 - On a site with a UniFi OS gateway, the uplink rate the controller shows is
   computed by the gateway, not from the bridge's counters.
 
-[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/JohanDevl/switch-inform-bridge/releases/tag/v0.1.0
