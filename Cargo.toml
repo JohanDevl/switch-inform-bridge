@@ -16,7 +16,7 @@ switch-inform-netgear-plus = { path = "crates/backend-netgear-plus" }
 
 aes = "0.8"
 cbc = { version = "0.1", features = ["std"] }
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 flate2 = "1"
 snap = "1"
 md-5 = "0.11"
