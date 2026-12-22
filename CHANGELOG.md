@@ -33,6 +33,8 @@ and controller behaviour is unchanged.
 - README: ten Mermaid diagrams (architecture, switch session, adoption,
   topology, traffic rates and more). (#18, #22)
 - Images and binaries are now built on GitHub-hosted runners.
+- README: with Docker on Linux, the password file must belong to the
+  container's user (uid 65532), otherwise the bridge cannot read it.
 
 ## [0.1.0] - 2026-12-21
 
