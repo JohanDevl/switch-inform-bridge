@@ -171,13 +171,15 @@ You need the switch's web UI password, its IP, your controller's inform URL
 (`http://<controller>:8080/inform`), and a host on the same network (amd64 or
 arm64: a NAS, a Raspberry Pi, a Mac with Docker...).
 
-1. Write `config.toml` from [`config.example.toml`](config.example.toml) (see
-   [Configuration](#configuration)) and validate it with `check` (no network
-   I/O).
-2. Put the web UI password in a file readable only by you:
+1. Put the web UI password in a file readable only by you:
    `printf '%s\n' 'your-password' > switch_password && chmod 600 switch_password`.
    With Docker on Linux, also give it to the container's user:
    `sudo chown 65532:65532 switch_password` (see **Password file** below).
+   Do this first: if the file is missing, Docker creates a directory with
+   that name.
+2. Write `config.toml` from [`config.example.toml`](config.example.toml) (see
+   [Configuration](#configuration)) and validate it with `check` (no network
+   I/O).
 3. Start the bridge with one of the three options below, then adopt the device
    (see [Adoption](#adoption)).
 
@@ -240,8 +242,10 @@ switch (HTTP, port 80) and the controller (inform port, 8080 by default).
 * **Password file.** The container runs as uid 65532. On a Linux host, a
   `switch_password` with mode `0600` that belongs to you cannot be read by the
   bridge, which exits with `Permission denied`: run
-  `sudo chown 65532:65532 switch_password`. `check` does not open this file,
-  so it does not report the problem.
+  `sudo chown 65532:65532 switch_password` (changing the password later then
+  needs `sudo` too). `check` does not open this file, so it does not report
+  the problem. `config.toml` holds no secret and only has to be readable by
+  that user (mode `0644`).
 * **Stop timeout (30 s).** On `SIGTERM` the bridge lets a switch session in
   progress finish and log out. The worst case (read hitting its 8 s deadline,
   then the logout and its timeout) is about 17 s, more than Docker's default
