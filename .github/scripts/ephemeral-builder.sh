@@ -3,7 +3,8 @@
 #
 #   ephemeral-builder.sh create   creates and boots a builder with a unique
 #                                 name, and points the rest of the job at it
-#                                 (BUILDX_BUILDER in $GITHUB_ENV)
+#                                 (BUILDX_BUILDER and BUILDX_CONFIG in
+#                                 $GITHUB_ENV)
 #   ephemeral-builder.sh rm       removes it with its state (run in an
 #                                 `if: always()` step)
 #
@@ -19,7 +20,13 @@ case "${1:-}" in
     : "${BUILDKIT_IMAGE:?set BUILDKIT_IMAGE}" "${GITHUB_ENV:?}"
     docker buildx create --name "$name" --driver docker-container \
       --driver-opt "image=$BUILDKIT_IMAGE" --bootstrap >/dev/null
-    echo "BUILDX_BUILDER=$name" >> "$GITHUB_ENV"
+    # buildx keeps its builders under $DOCKER_CONFIG by default: pin that
+    # directory, or a later step that changes DOCKER_CONFIG (the job-local
+    # GHCR login) no longer finds the builder.
+    {
+      echo "BUILDX_BUILDER=$name"
+      echo "BUILDX_CONFIG=${BUILDX_CONFIG:-${DOCKER_CONFIG:-$HOME/.docker}/buildx}"
+    } >> "$GITHUB_ENV"
     docker buildx inspect "$name" | sed -n '1,/^Platforms:/p'
     ;;
   rm)
