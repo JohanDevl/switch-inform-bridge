@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/backend-netgear-plus", "crates/bridge"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
@@ -19,19 +19,19 @@ cbc = { version = "0.1", features = ["std"] }
 aes-gcm = "0.10"
 flate2 = "1"
 snap = "1"
-md-5 = "0.10"
+md-5 = "0.11"
 hex = "0.4"
-rand = "0.8"
+rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-thiserror = "1"
+toml = "1"
+thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-scraper = "0.20"
+scraper = "0.29"
 futures = "0.3"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
