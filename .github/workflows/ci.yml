@@ -15,13 +15,11 @@ name: ci
 # CHANGELOG section) is release-pr.yml: it must also run on `edited`
 # (retargeting), which this workflow does not need to.
 #
-# Every job runs on the repository's self-hosted runner (JohanDevl/gh-runners).
-# Checks use its persistent BuildKit builder `netgear-unifi-bridge-ci`
-# (BUILDX_BUILDER in the runner's environment) and its layer and cargo caches.
-# Pull requests can write to those caches, so the publish jobs do NOT use
-# them: each builds from scratch in a throwaway builder
-# (.github/scripts/ephemeral-builder.sh). No cache action, no new secret: GHCR
-# is reached with the job's GITHUB_TOKEN.
+# Every job runs on a GitHub-hosted runner, a fresh VM: this repository is
+# public, and a self-hosted runner would execute the code of any fork's pull
+# request. Every image build starts from scratch in a BuildKit builder pinned
+# by digest (.github/scripts/ephemeral-builder.sh). No cache action, no
+# secret: GHCR is reached with the job's GITHUB_TOKEN.
 
 on:
   push:
@@ -39,17 +37,18 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
   IMAGE_NAME: switch-inform-bridge
   PLATFORMS: linux/amd64,linux/arm64
   # QEMU user-mode emulator used only to run the arm64 binary in a throwaway
-  # container (no binfmt_misc registration on the host). Pinned by digest.
+  # container (no binfmt_misc registration on the runner). Pinned by digest.
   QEMU_IMAGE: tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-  # BuildKit of the publish jobs' throwaway builders (v0.35.2), pinned by digest.
+  # BuildKit of the image builds (v0.35.2), pinned by digest.
   BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
 jobs:
   check:
-    runs-on: netcup-netgear-unifi-bridge
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,7 +66,7 @@ jobs:
 
   # The README's MSRV badge is the `rust-version` of Cargo.toml: keep it true.
   msrv:
-    runs-on: netcup-netgear-unifi-bridge
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,7 +82,7 @@ jobs:
   # so a release is never published with a known-vulnerable dependency
   # (audit.yml only re-runs it weekly for new advisories).
   cargo-deny:
-    runs-on: netcup-netgear-unifi-bridge
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,7 +99,7 @@ jobs:
   # from its OCI export, and the amd64 image starts. Pushes nothing.
   image:
     needs: check
-    runs-on: netcup-netgear-unifi-bridge
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,6 +107,9 @@ jobs:
       - name: Version
         id: version
         run: echo "value=$(.github/scripts/version.sh)" >> "$GITHUB_OUTPUT"
+      # The runner's default builder cannot export multi-platform images.
+      - name: BuildKit builder
+        run: .github/scripts/ephemeral-builder.sh create
       - name: Build the image (amd64 + arm64, not pushed)
         run: |
           docker buildx build --platform "$PLATFORMS" \
@@ -140,7 +142,7 @@ jobs:
   publish-develop:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     needs: [check, msrv, cargo-deny, image]
-    runs-on: netcup-netgear-unifi-bridge
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -148,7 +150,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Throwaway builder (no cache shared with pull requests)
+      - name: BuildKit builder
         run: .github/scripts/ephemeral-builder.sh create
       - name: Log in to GHCR (job-local Docker config)
         env:
@@ -195,7 +197,7 @@ jobs:
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [check, msrv, cargo-deny, image]
-    runs-on: netcup-netgear-unifi-bridge
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write
@@ -230,9 +232,8 @@ jobs:
         if: steps.plan.outputs.mode == 'release'
         run: .github/scripts/release-notes-ready.sh "${{ steps.plan.outputs.version }}"
 
-      # Built from scratch: nothing published comes from the persistent
-      # builder's caches, which pull requests can write to.
-      - name: Throwaway builder (no cache shared with pull requests)
+      # Built from scratch: nothing published comes from a shared cache.
+      - name: BuildKit builder
         if: steps.plan.outputs.mode == 'release'
         run: .github/scripts/ephemeral-builder.sh create
 

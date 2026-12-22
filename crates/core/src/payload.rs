@@ -703,7 +703,9 @@ mod tests {
     #[test]
     fn uplink_counters_are_the_smoothed_counters_of_the_uplink_port() {
         // Mid-ramp: the uplink port was read at 1_000/2_000 then 61_000/122_000
-        // bytes, 60 s apart, and the read was 30 s ago. The ramped counters are
+        // bytes, 10 s apart, and the read was 5 s ago (short, so that the
+        // subtraction below cannot underflow on a freshly booted host whose
+        // monotonic clock starts at zero). The ramped counters are
         // about halfway; the uplink interface and the device summary must
         // carry exactly the port row's values, never the raw read (which would
         // bring the spike back).
@@ -712,8 +714,8 @@ mod tests {
         p2.tx_bytes = 122_000;
         let mut c = cached(vec![port(1, true), p2], vec![]);
         c.ramp_from = vec![[None, None], [Some(1_000), Some(2_000)]];
-        c.ramp_span = Duration::from_secs(60);
-        c.read_at = Instant::now() - Duration::from_secs(30);
+        c.ramp_span = Duration::from_secs(10);
+        c.read_at = Instant::now() - Duration::from_secs(5);
         let v = build(&with_neighbor(), &hw(), &adopted(), Some(&c), 10);
         let row = &v["port_table"][1];
         assert_eq!(row["is_uplink"], true);

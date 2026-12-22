@@ -13,7 +13,7 @@ body:
     attributes:
       label: Version
       description: "`switch-inform-bridge --version`, or the image tag."
-      placeholder: "0.1.0 / ghcr.io/johandevl/switch-inform-bridge:0.1.0"
+      placeholder: "0.1.1 / ghcr.io/johandevl/switch-inform-bridge:0.1.1"
     validations:
       required: true
   - type: input

@@ -187,7 +187,7 @@ Multi-arch image (`linux/amd64`, `linux/arm64`):
 ```yaml
 services:
   switch-inform-bridge:
-    image: ghcr.io/johandevl/switch-inform-bridge:latest   # or pin a version, e.g. :0.1.0
+    image: ghcr.io/johandevl/switch-inform-bridge:latest   # or pin a version, e.g. :0.1.1
     restart: unless-stopped
     stop_grace_period: 30s
     volumes:
@@ -249,7 +249,7 @@ ships static Linux binaries (musl, no runtime dependency) for `x86_64` and
 `aarch64`, with their SHA-256:
 
 ```sh
-v=0.1.0; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
+v=0.1.1; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
 base=https://github.com/JohanDevl/switch-inform-bridge/releases/download/v$v
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz"
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz.sha256"
@@ -844,14 +844,14 @@ Image tags on `ghcr.io/johandevl/switch-inform-bridge` (multi-arch
 
 | Tag | Moves | Built from |
 |---|---|---|
-| `X.Y.Z` (e.g. `0.1.0`) | never | a release |
+| `X.Y.Z` (e.g. `0.1.1`) | never | a release |
 | `X.Y` (e.g. `0.1`) | to the latest patch of that line | `main` |
 | `latest` | to the latest release | `main` |
 | `main` | with each release | `main` |
 | `develop` | with each push to `develop` | `develop` (pre-release, for testing) |
 | `sha-<short>` | never | a `develop` commit |
 
-Pin a version (`:0.1.0` or `:0.1`) in production.
+Pin a version (`:0.1.1` or `:0.1`) in production.
 
 ## Credits
 
