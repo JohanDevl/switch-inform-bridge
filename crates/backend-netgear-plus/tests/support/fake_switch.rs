@@ -3,8 +3,10 @@
 //!
 //! * one web session at a time, opened by a login with the right hash;
 //! * a token used after its logout is counted (the real switch may reboot);
+//! * the port form is answered with the port page, as on a GS810EMX, or with
+//!   `SUCCESS`, as documented on a GS110EMX ([`WriteReply`]);
 //! * `PORT_NO` is a list of ports **each followed by a semicolon**. A bare
-//!   number gets the same `SUCCESS` reply and changes nothing;
+//!   number gets the same reply and changes nothing;
 //! * the form's flow control and label are applied too: a wrong or missing
 //!   value overwrites the port's setting;
 //! * page rows are not closed (`</tr>`), labels are HTML-escaped.
@@ -30,7 +32,8 @@ const RAND: &str = "1234567890";
 pub enum WriteFault {
     #[default]
     None,
-    /// `SUCCESS`, nothing applied.
+    /// Usual reply, nothing applied. A replied page shows the requested state
+    /// all the same.
     Ignored,
     /// Applied, but the reply comes after the client's timeout.
     AppliedThenHangs,
@@ -48,6 +51,19 @@ pub enum WriteFault {
     ReadBackFails,
 }
 
+/// What the port form is answered with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[allow(dead_code)] // the example only uses the default
+pub enum WriteReply {
+    /// The port page.
+    #[default]
+    Page,
+    Success,
+    /// A page of several lines that is neither, with the token in a form field
+    /// and in its text.
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
     pub mode: String,
@@ -56,12 +72,25 @@ pub struct Port {
     pub cabled: bool,
 }
 
+/// Where the port page shows the labels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[allow(dead_code)]
+pub enum Labels {
+    /// As text, in their own cell.
+    #[default]
+    Text,
+    /// In a text field of that cell.
+    Field,
+    /// After the port number, their own cell being empty.
+    NumberCell,
+}
+
 #[derive(Default)]
 pub struct State {
     pub ports: Vec<Port>,
     pub fault: WriteFault,
-    /// Labels are shown in a text field instead of plain text.
-    pub labels_in_fields: bool,
+    pub reply: WriteReply,
+    pub labels: Labels,
     token: Option<String>,
     logins: u32,
     /// `METHOD path`, in order.
@@ -85,6 +114,24 @@ impl State {
     }
     pub fn enabled(&self, n: usize) -> bool {
         self.ports[n - 1].mode != "6"
+    }
+    fn port_page(&self, ports: &[Port]) -> String {
+        port_settings(ports, self.labels, self.token.as_deref().unwrap_or(""))
+    }
+    fn write_reply(&self, ports: &[Port]) -> String {
+        match self.reply {
+            WriteReply::Page => self.port_page(ports),
+            WriteReply::Success => "SUCCESS".into(),
+            WriteReply::Other => {
+                let token = self.token.as_deref().unwrap_or("");
+                // The visible token crosses the 80th character.
+                format!(
+                    "<html>\n<body>\n<input type=\"hidden\" name=\"Gambit\" value=\"{token}\">\n\
+                     <h1>Busy</h1>\n<p>The settings page is not available now, reopen it with\n\
+                     session {token} later</p>\n</body></html>"
+                )
+            }
+        }
     }
 }
 
@@ -215,14 +262,17 @@ impl FakeSwitch {
                 if s.fault == WriteFault::ReadBackFails && !s.writes.is_empty() {
                     return (500, String::new(), None);
                 }
-                (200, port_settings(&s.ports, s.labels_in_fields), None)
+                (200, s.port_page(&s.ports), None)
             }
             ("POST", "/iss/specific/port_settings.html") => {
                 s.writes.push(body.to_string());
                 let slow = Some(Duration::from_millis(1500));
+                let mut asked = s.ports.clone();
+                apply(&mut asked, params);
+                let reply = s.write_reply(&asked);
                 match s.fault {
-                    WriteFault::Ignored => return (200, "SUCCESS".into(), None),
-                    WriteFault::Hangs => return (200, "SUCCESS".into(), slow),
+                    WriteFault::Ignored => return (200, reply, None),
+                    WriteFault::Hangs => return (200, reply, slow),
                     WriteFault::Error500 => return (500, String::new(), None),
                     WriteFault::SessionLost => {
                         s.token = None;
@@ -238,7 +288,7 @@ impl FakeSwitch {
                     s.ports[4].mode = "5".into();
                 }
                 let delay = slow.filter(|_| s.fault == WriteFault::AppliedThenHangs);
-                (200, "SUCCESS".into(), delay)
+                (200, reply, delay)
             }
             ("GET", "/iss/specific/interface_stats.html") => {
                 s.rx += 1_000_000;
@@ -320,9 +370,11 @@ fn escape(s: &str) -> String {
         .replace('>', "&#62;")
 }
 
-fn port_settings(ports: &[Port], labels_in_fields: bool) -> String {
-    let mut out = String::from(
-        "<html><body><form><input type=\"hidden\" name=\"PORT_NO\" value=\"\">\
+fn port_settings(ports: &[Port], labels: Labels, token: &str) -> String {
+    let mut out = format!(
+        "<!DOCTYPE HTML>\n<html>\n<head>\n<title>Port Status</title>\n</head>\n<body><form>\
+         <input type=\"hidden\" name=\"Gambit\" value=\"{token}\">\
+         <input type=\"hidden\" name=\"PORT_NO\" value=\"\">\
          <input type=\"hidden\" name=\"PHYSICAL_MODE\" value=\"\"></form><table>\n",
     );
     for (i, p) in ports.iter().enumerate() {
@@ -339,13 +391,18 @@ fn port_settings(ports: &[Port], labels_in_fields: bool) -> String {
             (true, 1 | 2) => "10G Full",
             _ => "1000M Full",
         };
-        let mut label = escape(&p.label);
-        if labels_in_fields {
-            label = format!("<input type=\"text\" value=\"{label}\">");
-        }
+        let label = escape(&p.label);
+        let (number, label) = match labels {
+            Labels::Text => (n.to_string(), label),
+            Labels::Field => (
+                n.to_string(),
+                format!("<input type=\"text\" value=\"{label}\">"),
+            ),
+            Labels::NumberCell => (format!("{n}<br>{label}"), String::new()),
+        };
         out.push_str(&format!(
             "<tr class=\"portID\">\n<td><input type=\"checkbox\" name=\"checkbox\" value=\"checked\"></td>\n\
-             <td sel=\"text\">{n}\n<input type=\"hidden\" name=\"PORT_NO\" value=\"{n}\" ></td>\n\
+             <td sel=\"text\">{number}\n<input type=\"hidden\" name=\"PORT_NO\" value=\"{n}\" ></td>\n\
              <td sel=\"input\">{}</td>\n<td sel=\"plain\">{}</td>\n\
              <td id=\"an\" sel=\"select\">{mode}\n<input type=\"hidden\" name=\"PHYSICAL_MODE\" value=\"{}\" ></td>\n\
              <td sel=\"plain\">{speed}</td>\n\

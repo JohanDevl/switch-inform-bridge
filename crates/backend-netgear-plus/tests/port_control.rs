@@ -6,7 +6,7 @@ mod fake_switch;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fake_switch::{FakeSwitch, WriteFault, PASSWORD};
+use fake_switch::{FakeSwitch, Labels, WriteFault, WriteReply, PASSWORD};
 use switch_inform_core::{BackendError, SecretString, SwitchBackend, WriteOutcome, WriteReport};
 use switch_inform_netgear_plus::{EmxModel, Limits, NetgearPlusBackend};
 
@@ -15,6 +15,49 @@ const GET_PORTS: &str = "GET /iss/specific/port_settings.html";
 const POST_PORTS: &str = "POST /iss/specific/port_settings.html";
 const GET_STATS: &str = "GET /iss/specific/interface_stats.html";
 const LOGOUT: &str = "GET /iss/specific/logout.html";
+
+/// Log lines of the running test. The subscriber is global but writes to a
+/// buffer of the current thread, where `#[tokio::test]` runs everything.
+mod logs {
+    use std::cell::RefCell;
+    use std::io::Write;
+    use std::sync::Once;
+
+    thread_local! {
+        static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Buf;
+
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            BUF.with(|v| v.borrow_mut().extend_from_slice(b));
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn start() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(|| Buf)
+                .init();
+        });
+        take();
+    }
+
+    /// Lines logged since the last call.
+    pub fn take() -> Vec<String> {
+        let b = BUF.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        let text = String::from_utf8(b).unwrap();
+        text.lines().map(|l| l.trim().to_string()).collect()
+    }
+}
 
 fn switch() -> FakeSwitch {
     FakeSwitch::start("127.0.0.1:0").unwrap()
@@ -94,7 +137,15 @@ async fn without_port_control_the_session_is_the_read_only_one() {
 
 #[tokio::test]
 async fn disable_then_enable_a_port_in_one_session_each() {
+    for reply in [WriteReply::Page, WriteReply::Success] {
+        disable_then_enable(reply).await;
+    }
+}
+
+async fn disable_then_enable(reply: WriteReply) {
+    logs::start();
     let sw = switch();
+    sw.state().reply = reply;
     let b = control(&sw, &[5]);
     assert!(b.write_capabilities().port_enable);
     let before = sw.state().ports.clone();
@@ -133,6 +184,34 @@ async fn disable_then_enable_a_port_in_one_session_each() {
     assert_eq!(admin(&r, 5), Some(true));
     assert_eq!(sw.state().ports, before);
     assert_clean(&sw);
+    // Both replies are normal: nothing to warn about.
+    let log = logs::take();
+    assert!(log.iter().any(|l| l.contains("writing the port setting")));
+    assert!(
+        !log.iter().any(|l| l.contains("WARN")),
+        "{reply:?}: {log:#?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unexpected_reply_is_logged_on_one_line_without_the_token() {
+    logs::start();
+    let sw = switch();
+    sw.state().reply = WriteReply::Other;
+    let b = control(&sw, &[5]);
+    // Still not an error: the read-back decides.
+    let r = b.set_port_enabled(5, false).await.unwrap();
+    assert_eq!(r.outcome, WriteOutcome::Confirmed);
+    let log = logs::take();
+    let at = log.iter().position(|l| l.starts_with("WARN")).unwrap();
+    assert!(
+        log[at].contains("unexpected reply to the port write")
+            && log[at].contains("reply=\"Busy The settings page is not available now"),
+        "{log:#?}"
+    );
+    assert!(log[at + 1].starts_with("INFO"), "one line: {log:#?}");
+    assert!(!log.iter().any(|l| l.contains("faket")), "{log:#?}");
+    assert_clean(&sw);
 }
 
 #[tokio::test]
@@ -164,6 +243,7 @@ async fn a_bare_port_number_would_be_accepted_and_ignored() {
             body.len()
         ))
     };
+    sw.state().reply = WriteReply::Success;
     let hash = switch_inform_netgear_plus::crypt::merge_hash(PASSWORD, "1234567890");
     let page = post("/homepage.html", format!("LoginPassword={hash}"));
     let token = page
@@ -207,15 +287,19 @@ async fn a_port_outside_the_list_opens_no_session() {
 }
 
 #[tokio::test]
-async fn success_without_effect_is_detected_by_the_read_back() {
-    let sw = switch();
-    sw.state().fault = WriteFault::Ignored;
-    let b = control(&sw, &[5]);
-    let r = b.set_port_enabled(5, false).await.unwrap();
-    assert_eq!(r.outcome, WriteOutcome::NotApplied);
-    assert_eq!(admin(&r, 5), Some(true));
-    assert_eq!(requests(&sw), [GET_PORTS, POST_PORTS, GET_PORTS, LOGOUT]);
-    assert_clean(&sw);
+async fn a_normal_reply_without_effect_is_detected_by_the_read_back() {
+    // The replied page even shows the port as disabled.
+    for reply in [WriteReply::Page, WriteReply::Success] {
+        let sw = switch();
+        sw.state().fault = WriteFault::Ignored;
+        sw.state().reply = reply;
+        let b = control(&sw, &[5]);
+        let r = b.set_port_enabled(5, false).await.unwrap();
+        assert_eq!(r.outcome, WriteOutcome::NotApplied, "{reply:?}");
+        assert_eq!(admin(&r, 5), Some(true));
+        assert_eq!(requests(&sw), [GET_PORTS, POST_PORTS, GET_PORTS, LOGOUT]);
+        assert_clean(&sw);
+    }
 }
 
 #[tokio::test]
@@ -405,7 +489,7 @@ async fn an_unverified_write_without_side_effect_does_not_lock() {
 #[tokio::test]
 async fn a_label_shown_in_a_form_field_is_never_erased() {
     let sw = switch();
-    sw.state().labels_in_fields = true;
+    sw.state().labels = Labels::Field;
     sw.state().port(5).label = "Media Streaming".into();
     let b = control(&sw, &[5, 6]);
     match b.set_port_enabled(5, false).await {
@@ -423,13 +507,117 @@ async fn a_label_shown_in_a_form_field_is_never_erased() {
 #[tokio::test]
 async fn a_label_in_a_form_field_changed_on_another_port_locks() {
     let sw = switch();
-    sw.state().labels_in_fields = true;
+    sw.state().labels = Labels::Field;
     sw.state().port(5).label = String::new();
     sw.state().port(6).label = "Gaming".into();
     sw.state().fault = WriteFault::SideEffect;
     let b = control(&sw, &[5]);
     b.set_port_enabled(5, false).await.unwrap();
     assert_locked(b.set_port_enabled(5, true).await);
+}
+
+#[tokio::test]
+async fn a_label_shown_in_the_number_cell_is_never_erased() {
+    logs::start();
+    let sw = switch();
+    sw.state().labels = Labels::NumberCell;
+    sw.state().port(9).label = "Media Streaming".into();
+    let b = control(&sw, &[6, 9]);
+    b.read().await.unwrap();
+    let log = logs::take();
+    let line = |port: &str| log.iter().find(|l| l.contains(port)).unwrap();
+    assert!(line("port=6").contains("this port can be controlled"));
+    let refused = line("port=9");
+    assert!(
+        refused.contains("CANNOT be controlled") && refused.contains("9 Media Streaming"),
+        "{refused}"
+    );
+    requests(&sw);
+    match b.set_port_enabled(9, false).await {
+        Err(BackendError::Refused(m)) => assert!(m.contains("9 Media Streaming"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(requests(&sw), [GET_PORTS, LOGOUT]);
+    assert_eq!(sw.state().port(9).label, "Media Streaming");
+    // A cell with the number alone holds nothing to lose.
+    let r = b.set_port_enabled(6, false).await.unwrap();
+    assert_eq!(r.outcome, WriteOutcome::Confirmed);
+    assert_clean(&sw);
+}
+
+#[tokio::test]
+async fn a_label_in_the_number_cell_changed_on_another_port_locks() {
+    let sw = switch();
+    sw.state().labels = Labels::NumberCell;
+    sw.state().port(5).label = String::new();
+    sw.state().port(6).label = "Gaming".into();
+    sw.state().fault = WriteFault::SideEffect;
+    let b = control(&sw, &[5]);
+    b.set_port_enabled(5, false).await.unwrap();
+    assert_locked(b.set_port_enabled(5, true).await);
+}
+
+#[tokio::test]
+async fn the_label_read_is_logged_with_each_controllable_port() {
+    logs::start();
+    let sw = switch();
+    let b = control(&sw, &[5, 6]);
+    b.read().await.unwrap();
+    let log = logs::take();
+    for expected in [
+        "port=5 enabled=Some(true) label=\"Desk & lamp (A)\"",
+        "port=6 enabled=Some(true) label=\"\"",
+    ] {
+        assert!(
+            log.iter()
+                .any(|l| l.contains("this port can be controlled") && l.contains(expected)),
+            "{expected}: {log:#?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_label_that_looks_like_the_login_page_does_not_leave_the_session_open() {
+    let sw = switch();
+    sw.state().port(5).label = "/wmi/login".into();
+    let b = control(&sw, &[5]);
+    b.read().await.unwrap();
+    assert_eq!(requests(&sw), [GET_PORTS, GET_STATS, LOGOUT]);
+    let r = b.set_port_enabled(5, false).await.unwrap();
+    assert_eq!(r.outcome, WriteOutcome::Confirmed);
+    assert_eq!(requests(&sw), [GET_PORTS, POST_PORTS, GET_PORTS, LOGOUT]);
+    assert_eq!(sw.state().port(5).label, "/wmi/login");
+    assert_clean(&sw);
+}
+
+#[tokio::test]
+async fn a_write_refused_before_it_is_sent_leaves_nothing_to_verify() {
+    let sw = switch();
+    // A write needs one request's worst case (timeout + 0.5 s) before the
+    // deadline (this one + the timeout): there is never enough time left.
+    let b = NetgearPlusBackend::http_with_port_control(
+        EmxModel::Gs810emx,
+        SecretString::new(PASSWORD.into()),
+        &sw.addr.to_string(),
+        Limits {
+            request_timeout: Duration::from_secs(5),
+            deadline: Duration::from_millis(500),
+        },
+        [5, 7].into(),
+    )
+    .unwrap();
+    for port in [5, 7] {
+        // Not "locked" the second time: the change made by hand in between is
+        // not blamed on a write that never left.
+        assert!(matches!(
+            b.set_port_enabled(port, false).await,
+            Err(BackendError::Deadline)
+        ));
+        assert_eq!(requests(&sw), [GET_PORTS, LOGOUT]);
+        sw.state().port(6).label = "by hand".into();
+    }
+    assert!(sw.state().writes.is_empty());
+    assert_clean(&sw);
 }
 
 #[tokio::test]

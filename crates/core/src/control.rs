@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -179,6 +179,8 @@ pub struct PortControl {
     allowed: BTreeSet<u16>,
     inner: Mutex<Inner>,
     notify: Notify,
+    /// Number of write sessions finished, whatever their result.
+    write_sessions: watch::Sender<u64>,
 }
 
 fn verb(enabled: bool) -> &'static str {
@@ -202,6 +204,7 @@ impl PortControl {
             allowed: allowed.into_iter().collect(),
             inner: Mutex::new(Inner::default()),
             notify: Notify::new(),
+            write_sessions: watch::Sender::new(0),
         }
     }
 
@@ -272,6 +275,12 @@ impl PortControl {
     /// Resolves when an order was submitted since the last call.
     pub async fn submitted(&self) {
         self.notify.notified().await;
+    }
+
+    /// Changes each time a write session ends, confirmed or not: at most once
+    /// per [`WRITE_GAP`].
+    pub fn write_sessions(&self) -> watch::Receiver<u64> {
+        self.write_sessions.subscribe()
     }
 
     pub fn pending(&self) -> usize {
@@ -395,6 +404,8 @@ impl PortControl {
                 o.attempts += 1;
             }
         }
+        drop(g);
+        self.write_sessions.send_modify(|n| *n += 1);
         done
     }
 
