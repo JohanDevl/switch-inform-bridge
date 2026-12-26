@@ -1,5 +1,6 @@
 //! TOML configuration.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,6 +19,21 @@ pub struct Config {
     #[serde(default)]
     pub poll: PollCfg,
     pub inform: InformCfg,
+    #[serde(default)]
+    pub control: ControlCfg,
+}
+
+/// Port control: applying "enable/disable port" from the controller. Off by
+/// default; without it the bridge is read-only.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Ports (1-based) the controller may enable and disable. Never the uplink
+    /// port, and never the port of the host the bridge runs on.
+    #[serde(default)]
+    pub allowed_ports: Vec<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,9 +106,9 @@ pub struct InformCfg {
     /// Firmware version reported to the controller.
     #[serde(default = "default_firmware")]
     pub firmware: String,
-    /// Uplink port (1-based).
-    #[serde(default = "default_uplink")]
-    pub uplink_port: u16,
+    /// Uplink port (1-based), 1 if absent. Required by port control. Use
+    /// [`InformCfg::uplink_port`].
+    pub uplink_port: Option<u16>,
     /// Adoption state file (holds the device key, created 0600).
     pub state_file: PathBuf,
     /// Device on the other end of the uplink cable (optional), reported to
@@ -102,6 +118,12 @@ pub struct InformCfg {
     /// cannot read its MAC table: this list is declarative, see README.
     #[serde(default)]
     pub static_clients: Vec<StaticClientCfg>,
+}
+
+impl InformCfg {
+    pub fn uplink_port(&self) -> u16 {
+        self.uplink_port.unwrap_or(1)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,9 +190,6 @@ pub const DEFAULT_FIRMWARE: &str = "7.6.11.17272";
 fn default_firmware() -> String {
     DEFAULT_FIRMWARE.into()
 }
-fn default_uplink() -> u16 {
-    1
-}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -198,7 +217,7 @@ impl Config {
         if self.poll.stale_after_intervals < 2 {
             bail!("poll.stale_after_intervals must be >= 2");
         }
-        if self.inform.uplink_port == 0 {
+        if self.inform.uplink_port() == 0 {
             bail!("inform.uplink_port is 1-based");
         }
         if let Some(n) = &self.inform.uplink_neighbor {
@@ -226,6 +245,7 @@ impl Config {
                 }
             }
         }
+        self.validate_control()?;
         let mut seen = std::collections::HashSet::new();
         for c in &self.inform.static_clients {
             let who = c.label();
@@ -246,7 +266,7 @@ impl Config {
             if c.port == 0 {
                 bail!("inform.static_clients: {who}: port is 1-based");
             }
-            if c.port == self.inform.uplink_port {
+            if c.port == self.inform.uplink_port() {
                 bail!(
                     "inform.static_clients: {who} is on uplink_port {}: clients upstream \
                      of the switch must not be declared behind it",
@@ -260,9 +280,52 @@ impl Config {
         Ok(())
     }
 
+    /// The list is checked even when control is off, so that switching it on
+    /// later cannot reveal a dangerous entry.
+    fn validate_control(&self) -> Result<()> {
+        let c = &self.control;
+        for (i, port) in c.allowed_ports.iter().enumerate() {
+            if *port == 0 {
+                bail!("control.allowed_ports: ports are 1-based");
+            }
+            if *port == self.inform.uplink_port() {
+                bail!(
+                    "control.allowed_ports contains port {port}, the uplink port \
+                     (inform.uplink_port): disabling it would cut the switch off from the \
+                     controller, with no way back from there"
+                );
+            }
+            if c.allowed_ports[..i].contains(port) {
+                bail!("control.allowed_ports: port {port} is listed more than once");
+            }
+        }
+        if c.enabled && self.inform.uplink_port.is_none() {
+            bail!(
+                "control.enabled needs inform.uplink_port to be set explicitly: it is the \
+                 port cabled to the gateway or upstream switch, which the bridge must \
+                 never disable, so it is not guessed"
+            );
+        }
+        if c.enabled && c.allowed_ports.is_empty() {
+            bail!("control.enabled needs at least one port in control.allowed_ports");
+        }
+        if c.enabled && self.switch.fixtures_dir.is_some() {
+            bail!("control.enabled cannot be used with switch.fixtures_dir: captured pages cannot be written");
+        }
+        Ok(())
+    }
+
     /// Checks that need the switch's port layout (no I/O): every declared
-    /// client must sit on a port the switch has.
+    /// client and controlled port must exist on the switch.
     pub fn validate_hardware(&self, hw: &HardwareInfo) -> Result<()> {
+        for port in &self.control.allowed_ports {
+            if !hw.ports.iter().any(|p| p.index == *port) {
+                bail!(
+                    "control.allowed_ports: port {port} does not exist on this switch ({} ports)",
+                    hw.port_count()
+                );
+            }
+        }
         for c in &self.inform.static_clients {
             if !hw.ports.iter().any(|p| p.index == c.port) {
                 bail!(
@@ -274,6 +337,13 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Ports the controller may enable and disable; `None` when control is off.
+    pub fn controlled_ports(&self) -> Option<BTreeSet<u16>> {
+        self.control
+            .enabled
+            .then(|| self.control.allowed_ports.iter().copied().collect())
     }
 
     /// The declared clients, in the form the payload builder uses.
@@ -391,6 +461,96 @@ mod tests {
                     max_speed_mbps: 1000,
                 })
                 .collect(),
+        }
+    }
+
+    fn with_control(lines: &str) -> Config {
+        toml::from_str(&format!("{EXAMPLE}\n[control]\n{lines}\n")).unwrap()
+    }
+
+    #[test]
+    fn port_control_is_off_by_default() {
+        let cfg: Config = toml::from_str(EXAMPLE).unwrap();
+        assert!(!cfg.control.enabled && cfg.control.allowed_ports.is_empty());
+        assert_eq!(cfg.controlled_ports(), None);
+        // A list alone enables nothing.
+        let cfg = with_control("allowed_ports = [5, 6]");
+        cfg.validate().unwrap();
+        assert_eq!(cfg.controlled_ports(), None);
+    }
+
+    #[test]
+    fn example_control_block_is_valid() {
+        let cfg: Config = toml::from_str(&example_with_block("[control]")).unwrap();
+        cfg.validate().unwrap();
+        cfg.validate_hardware(&hw10()).unwrap();
+        assert_eq!(cfg.controlled_ports(), Some([7, 8].into()));
+    }
+
+    #[test]
+    fn the_uplink_port_can_never_be_controlled() {
+        for lines in [
+            "enabled = true\nallowed_ports = [5, 1]",
+            "enabled = false\nallowed_ports = [1]",
+        ] {
+            let err = with_control(lines).validate().unwrap_err().to_string();
+            assert!(err.contains("the uplink port"), "{err}");
+        }
+        // Whatever the uplink port is.
+        let text = EXAMPLE.replace("uplink_port = 1", "uplink_port = 9");
+        let text = format!("{text}\n[control]\nenabled = true\nallowed_ports = [9]\n");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn port_control_needs_an_explicit_uplink_port() {
+        let parse = |text: &str, control: &str| -> Config {
+            toml::from_str(&format!("{text}\n[control]\n{control}\n")).unwrap()
+        };
+        let implicit: Vec<&str> = EXAMPLE
+            .lines()
+            .filter(|l| !l.starts_with("uplink_port"))
+            .collect();
+        let implicit = implicit.join("\n");
+        assert_ne!(implicit.lines().count(), EXAMPLE.lines().count());
+        let on = "enabled = true\nallowed_ports = [5]";
+        let err = parse(&implicit, on).validate().unwrap_err().to_string();
+        assert!(err.contains("inform.uplink_port"), "{err}");
+        assert!(err.contains("explicitly"), "{err}");
+        parse(EXAMPLE, on).validate().unwrap();
+        // Without port control the key stays optional, 1 by default.
+        let cfg: Config = toml::from_str(&implicit).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.inform.uplink_port(), 1);
+        parse(&implicit, "allowed_ports = [5]").validate().unwrap();
+        assert!(parse(&implicit, "allowed_ports = [1]").validate().is_err());
+    }
+
+    #[test]
+    fn invalid_control_sections_are_rejected() {
+        for (lines, why) in [
+            ("enabled = true", "no port"),
+            ("enabled = true\nallowed_ports = []", "empty list"),
+            ("enabled = true\nallowed_ports = [0]", "port 0"),
+            ("enabled = true\nallowed_ports = [5, 5]", "duplicate"),
+        ] {
+            assert!(with_control(lines).validate().is_err(), "{why} accepted");
+        }
+        let cfg = with_control("enabled = true\nallowed_ports = [11]");
+        cfg.validate().unwrap();
+        let err = cfg.validate_hardware(&hw10()).unwrap_err().to_string();
+        assert!(err.contains("port 11 does not exist"), "{err}");
+        let mut cfg = with_control("enabled = true\nallowed_ports = [5]");
+        cfg.switch.fixtures_dir = Some("/fixtures".into());
+        assert!(cfg.validate().is_err(), "fixtures cannot be written");
+        for lines in [
+            "vlans = true",
+            "allowed_ports = [\"5\"]",
+            "allowed_ports = \"all\"",
+        ] {
+            let text = format!("{EXAMPLE}\n[control]\n{lines}\n");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{lines} parsed");
         }
     }
 

@@ -33,6 +33,14 @@ pub fn hardware(cfg: &Config) -> Result<HardwareInfo> {
     }
 }
 
+/// Whether the configured model supports port control. No I/O.
+pub fn supports_port_control(cfg: &Config) -> Result<bool> {
+    match cfg.switch.driver.as_str() {
+        "netgear-plus" => Ok(netgear_model(cfg)?.port_control()),
+        other => bail!("unknown switch.driver {other:?} (available: netgear-plus)"),
+    }
+}
+
 pub fn build(cfg: &Config) -> Result<Driver> {
     match cfg.switch.driver.as_str() {
         "netgear-plus" => {
@@ -43,12 +51,20 @@ pub fn build(cfg: &Config) -> Result<Driver> {
                     "this model is UNTESTED with this bridge"
                 );
             }
-            let backend = Arc::new(match &cfg.switch.fixtures_dir {
-                Some(dir) => {
+            let backend = Arc::new(match (&cfg.switch.fixtures_dir, cfg.controlled_ports()) {
+                (Some(dir), _) => {
                     warn!(dir = %dir.display(), "LAB MODE: serving fixture pages, no switch is contacted");
                     NetgearPlusBackend::fixtures(model, dir, Limits::default())
                 }
-                None => NetgearPlusBackend::http(
+                (None, Some(allowed)) => NetgearPlusBackend::http_with_port_control(
+                    model,
+                    cfg.password()?,
+                    &cfg.switch.host,
+                    Limits::default(),
+                    allowed,
+                )
+                .map_err(|e| anyhow!("{e}"))?,
+                (None, None) => NetgearPlusBackend::http(
                     model,
                     cfg.password()?,
                     &cfg.switch.host,

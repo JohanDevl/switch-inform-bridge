@@ -14,7 +14,7 @@ body:
     attributes:
       label: Proposal
       description: |
-        How it could work. Note that the bridge is read-only by design and
+        How it could work. Note that the bridge is read-only by default and
         must keep the switch safety rules (allow-list, one login, at most one
         read per minute).
   - type: textarea

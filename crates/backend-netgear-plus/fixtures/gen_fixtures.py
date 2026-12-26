@@ -35,7 +35,9 @@ def port_settings() -> str:
                 <input type="hidden" name="PHYSICAL_MODE" value="1" >
                 </td>
                 <td class="def" sel="plain">{speed}</td>
-                <td class="def" sel="select">Disable</td>
+                <td class="def" id="fc" sel="select">Disable
+                <input type="hidden" name="FLOW_CONTROL_MODE" value="1" >
+                </td>
                 <td class="def" sel="plain">9198</td>
               </tr>""")
     return f"""<!DOCTYPE HTML>

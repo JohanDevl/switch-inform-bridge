@@ -169,6 +169,30 @@ async fn logout_after_parse_error() {
 }
 
 #[tokio::test]
+async fn no_logout_once_the_switch_closed_the_session() {
+    // The login page instead of a data page, in its two forms: the token is
+    // dead, and a logout would replay it.
+    for page in [
+        "<html><input id='rand' value='1'></html>",
+        "<html><head><title>Redirect to Login</title></head></html>",
+    ] {
+        for (path, sent) in [(PATH_PORT_SETTINGS, 3), (PATH_INTERFACE_STATS, 4)] {
+            for control in [false, true] {
+                let t = Scripted::new(&[(path, Fault::Body(page))]);
+                let b = if control {
+                    controlled(t.clone())
+                } else {
+                    backend(t.clone())
+                };
+                assert!(matches!(b.read().await, Err(BackendError::Parse(_))));
+                assert_eq!(t.paths(), FULL[..sent]);
+                assert!(!b.last_report().unwrap().logout.attempted);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn logout_after_panic() {
     let t = Scripted::new(&[(PATH_INTERFACE_STATS, Fault::Panic)]);
     let b = backend(t.clone());
@@ -271,6 +295,66 @@ fn models() {
         "USLP8P"
     );
     assert!(EmxModel::Gs810emx.tested() && !EmxModel::Gs110emx.tested());
+}
+
+fn controlled(t: Arc<Scripted>) -> NetgearPlusBackend {
+    backend(t).with_port_control([5].into()).unwrap()
+}
+
+#[tokio::test]
+async fn port_control_does_not_change_the_read_session() {
+    let t = Scripted::new(&[]);
+    let b = controlled(t.clone());
+    let snap = b.read().await.unwrap();
+    assert_eq!(t.paths(), FULL);
+    assert_eq!(b.last_report().unwrap().posts, 1);
+    assert!(snap.ports.iter().all(|p| p.admin_read == Some(true)));
+}
+
+#[tokio::test]
+async fn a_write_session_stops_before_the_login_on_another_model() {
+    let t = Scripted::new(&[(
+        PATH_LOGIN_PAGE,
+        Fault::Body("<title>NETGEAR GS110EMX</title><input id='rand' value='1'>"),
+    )]);
+    let b = controlled(t.clone());
+    assert!(matches!(
+        b.set_port_enabled(5, false).await,
+        Err(BackendError::Guard(_))
+    ));
+    assert_eq!(t.paths(), [PATH_LOGIN_PAGE]);
+}
+
+#[tokio::test]
+async fn a_write_session_needs_the_model_to_be_announced() {
+    let t = Scripted::new(&[(PATH_LOGIN_PAGE, Fault::Body("<input id='rand' value='1'>"))]);
+    let b = controlled(t.clone());
+    assert!(matches!(
+        b.set_port_enabled(5, false).await,
+        Err(BackendError::Refused(_))
+    ));
+    assert_eq!(t.paths().last(), Some(&PATH_LOGOUT));
+    assert!(!t.paths().contains(&PATH_PORT_SETTINGS));
+}
+
+#[tokio::test]
+async fn a_write_session_logs_out_after_any_failure() {
+    for fault in [
+        Fault::Panic,
+        Fault::Timeout,
+        Fault::Status(500),
+        Fault::Body("<html></html>"),
+    ] {
+        let t = Scripted::new(&[(PATH_PORT_SETTINGS, fault)]);
+        let b = controlled(t.clone());
+        // The first page already fails: an error, because nothing was sent.
+        assert!(b.set_port_enabled(5, false).await.is_err());
+        assert_eq!(
+            t.paths(),
+            [PATH_LOGIN_PAGE, PATH_LOGIN, PATH_PORT_SETTINGS, PATH_LOGOUT]
+        );
+        assert_eq!(b.last_report().unwrap().posts, 1);
+    }
 }
 
 #[tokio::test]

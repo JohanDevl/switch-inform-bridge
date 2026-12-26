@@ -1,21 +1,25 @@
 //! Inform loop: periodically POST the cached status to the controller and
 //! process its replies.
 //!
-//! The agent never talks to the switch. It only reads the [`SnapshotCache`].
+//! The agent never talks to the switch. It only reads the [`SnapshotCache`];
+//! with port control, it queues orders that the poll task carries out.
 //! It only ever talks to the configured inform URL: URLs suggested by the
 //! controller are logged and ignored. It sends no discovery broadcast.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 use crate::backend::HardwareInfo;
 use crate::codec;
+use crate::control::PortControl;
+use crate::mac::Mac;
 use crate::payload::{self, DeviceIdentity};
 use crate::poller::SnapshotCache;
-use crate::response;
+use crate::response::{self, Outcome};
 use crate::secret::AuthKey;
 use crate::state::{AdoptionState, StateStore};
 
@@ -24,7 +28,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_BACKOFF: Duration = Duration::from_secs(30);
 /// Delay before the immediate re-inform that follows a command
 /// (`setparam`, `upgrade`, `reboot`, `cmd`...). Long enough that a controller
-/// repeating a command cannot turn the loop into a fast ping-pong.
+/// repeating a command cannot turn the loop into a fast ping-pong. Also the
+/// shortest wait before the early inform that follows a write session.
 pub const INFORM_NOW_DELAY: Duration = Duration::from_secs(3);
 /// After this many immediate re-informs in a row, use the normal interval.
 pub const MAX_INFORM_NOW_STREAK: u32 = 3;
@@ -39,6 +44,8 @@ pub struct Agent {
     /// this: the controller then shows the device offline instead of a frozen
     /// state (ports up, counters stuck).
     pub stale_after: Duration,
+    /// Port control, if enabled in the configuration.
+    pub control: Option<Arc<PortControl>>,
 }
 
 /// Delay before the next inform. `streak` counts the immediate re-informs in
@@ -51,6 +58,21 @@ pub fn next_inform_delay(inform_now: bool, streak: &mut u32, interval: Duration)
         *streak = 0;
         interval
     }
+}
+
+/// Resolves once a write session has ended since the last inform, so that the
+/// controller sees the result without waiting for the interval it asked for,
+/// but not before [`INFORM_NOW_DELAY`]. Never resolves without port control.
+/// One early inform per write session at most, and those are themselves
+/// limited ([`crate::control::WRITE_GAP`]).
+async fn write_finished(sessions: Option<&mut watch::Receiver<u64>>) {
+    let earliest = tokio::time::Instant::now() + INFORM_NOW_DELAY;
+    if let Some(s) = sessions {
+        if s.changed().await.is_ok() {
+            return tokio::time::sleep_until(earliest).await;
+        }
+    }
+    std::future::pending().await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +132,87 @@ impl Agent {
         }
     }
 
+    /// Start-up part of port control. Nothing here can lead to a write.
+    fn prepare_control(&self, state: &mut AdoptionState) {
+        let Some(control) = &self.control else {
+            // Port control was switched off: forget what the controller asked
+            // for, so that switching it on again starts from a new baseline.
+            if state.port_desired.take().is_some() {
+                if let Err(e) = self.store.save(state) {
+                    warn!(error = %e, "cannot remove the port states from the adoption state");
+                }
+            }
+            return;
+        };
+        match &state.port_desired {
+            Some(desired) => control.set_desired(desired),
+            // Adopted before port control was enabled. The controller only
+            // sends its configuration when something changes in it, and there
+            // is no reliable way to ask: Network 10.6 takes any version the
+            // device reports as its own.
+            None if state.adopted => warn!(
+                "port control has no baseline yet: the next configuration received only \
+                 serves as one. Change any setting of this device in the controller once \
+                 (e.g. a port name) before using port control"
+            ),
+            None => {}
+        }
+    }
+
+    /// Apply a controller reply to the adoption state, persist it, and queue
+    /// the port orders it carries, if any.
+    fn process(&self, reply: &Value, state: &mut AdoptionState, mac: Mac) -> Outcome {
+        let key = state.authkey.clone();
+        let out = response::handle_with_control(reply, state, self.control.is_some());
+        if out.state_changed {
+            // Remember which MAC the key belongs to (see
+            // `AdoptionState::issued_for_other_mac`).
+            state.mac = state.adopted.then_some(mac);
+            let saved = self.store.save(state);
+            if let Err(e) = &saved {
+                error!(
+                    error = %e,
+                    "cannot persist adoption state: the device will not \
+                     reconnect after a restart"
+                );
+            }
+            self.pass_orders(&key, state, &out.port_changes, saved.is_ok());
+        }
+        out
+    }
+
+    /// Hand the wanted states of a processed reply to port control.
+    fn pass_orders(
+        &self,
+        key_before: &AuthKey,
+        state: &AdoptionState,
+        changes: &[(u16, bool)],
+        saved: bool,
+    ) {
+        let Some(control) = &self.control else {
+            return;
+        };
+        if *key_before != state.authkey {
+            control.reset();
+        }
+        if let Some(desired) = &state.port_desired {
+            control.set_desired(desired);
+        }
+        if changes.is_empty() {
+            return;
+        }
+        if saved {
+            control.submit(changes);
+        } else {
+            // An order that is not recorded could be taken for a new one
+            // after a restart.
+            error!(
+                ?changes,
+                "port orders dropped: the state file cannot be written"
+            );
+        }
+    }
+
     /// Run until `shutdown` becomes true.
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let client = match reqwest::Client::builder()
@@ -138,6 +241,7 @@ impl Agent {
                 Err(e) => warn!(error = %e, "cannot record the MAC in the adoption state"),
             }
         }
+        self.prepare_control(&mut state);
         info!(
             model = self.identity.model.code,
             mac = %self.identity.mac,
@@ -150,6 +254,7 @@ impl Agent {
         let mut last_kind = String::new();
         let mut now_streak = 0u32;
         let mut paused = false;
+        let mut writes = self.control.as_ref().map(|c| c.write_sessions());
         loop {
             if *shutdown.borrow() {
                 break;
@@ -179,26 +284,19 @@ impl Agent {
             if id.inform_ip.is_empty() {
                 id.inform_ip = resolve_host_ip(&id.inform_url).await.unwrap_or_default();
             }
+            // This inform reports every write session that ended before it.
+            if let Some(w) = &mut writes {
+                w.mark_unchanged();
+            }
+            let mut informed = true;
             let delay = match self.inform_once(&client, &id, &state).await {
                 Ok(reply) => {
-                    let out = response::handle(&reply, &mut state);
+                    let out = self.process(&reply, &mut state, id.mac);
                     if out.kind != last_kind {
                         info!(kind = %out.kind, adopted = state.adopted, "controller reply");
                         last_kind = out.kind.clone();
                     } else {
                         debug!(kind = %out.kind, "controller reply");
-                    }
-                    if out.state_changed {
-                        // Remember which MAC the key belongs to (see
-                        // `AdoptionState::issued_for_other_mac`).
-                        state.mac = state.adopted.then_some(id.mac);
-                        if let Err(e) = self.store.save(&state) {
-                            error!(
-                                error = %e,
-                                "cannot persist adoption state: the device will not \
-                                 reconnect after a restart"
-                            );
-                        }
                     }
                     if let Some(i) = out.interval {
                         interval = i;
@@ -209,6 +307,7 @@ impl Agent {
                     warn!(error = %e, "inform failed");
                     last_kind.clear();
                     now_streak = 0;
+                    informed = false;
                     // Re-resolve the controller address next time (it may have moved).
                     if self.identity.inform_ip.is_empty() {
                         id.inform_ip.clear();
@@ -218,6 +317,8 @@ impl Agent {
             };
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
+                // Not after a failed inform: its back-off is kept.
+                _ = write_finished(writes.as_mut().filter(|_| informed)) => {}
                 _ = shutdown.changed() => {}
             }
         }
@@ -288,6 +389,155 @@ mod tests {
         let mut streak = 0;
         let short = Duration::from_secs(2);
         assert_eq!(next_inform_delay(true, &mut streak, short), short);
+    }
+
+    /// An agent with port control on ports 5 and 6, its state file, and the
+    /// state as [`Agent::run`] would load and prepare it.
+    struct Lab {
+        dir: tempfile::TempDir,
+        agent: Agent,
+        state: AdoptionState,
+    }
+
+    impl Lab {
+        fn start_in(dir: tempfile::TempDir, control: bool) -> Self {
+            let agent = Agent {
+                identity: DeviceIdentity {
+                    mac: "02:00:00:00:00:01".parse().unwrap(),
+                    ip: "192.0.2.10".into(),
+                    hostname: "t".into(),
+                    model: crate::models::by_code("USLP8P").unwrap(),
+                    firmware: "1.0.0".into(),
+                    inform_url: "http://192.0.2.1:8080/inform".into(),
+                    inform_ip: "192.0.2.1".into(),
+                    uplink_port: 1,
+                    uplink_neighbor: None,
+                    static_clients: vec![],
+                },
+                hardware: HardwareInfo {
+                    vendor: "t".into(),
+                    model: "t".into(),
+                    ports: vec![],
+                    poe: false,
+                },
+                cache: SnapshotCache::new(),
+                store: StateStore::new(dir.path().join("state.json")),
+                started: Instant::now(),
+                stale_after: Duration::from_secs(300),
+                control: control.then(|| Arc::new(PortControl::new([5, 6]))),
+            };
+            let mut state = agent.store.load().unwrap();
+            agent.prepare_control(&mut state);
+            Self { dir, agent, state }
+        }
+        fn new() -> Self {
+            Self::start_in(tempfile::tempdir().unwrap(), true)
+        }
+        /// Stop, then start again on the same state file.
+        fn restart(self, control: bool) -> Self {
+            Self::start_in(self.dir, control)
+        }
+        /// Process a message captured from UniFi Network 10.6, and return the
+        /// number of pending orders.
+        fn receive(&mut self, captured: &str) -> usize {
+            let p = format!(
+                "{}/tests/fixtures/setparam/{captured}.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            self.receive_json(serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap())
+        }
+        fn receive_json(&mut self, reply: Value) -> usize {
+            let mac = self.agent.identity.mac;
+            self.agent.process(&reply, &mut self.state, mac);
+            self.agent.control.as_ref().map_or(0, |c| c.pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn adoption_and_unrelated_settings_never_order_a_write() {
+        let mut lab = Lab::new();
+        assert_eq!(lab.receive("adoption_key"), 0);
+        // The very first configuration already has port 5 disabled.
+        assert_eq!(lab.receive("port5_disabled"), 0, "baseline only");
+        assert_eq!(lab.receive("port5_disabled"), 0, "sent again");
+        assert_eq!(lab.receive("port5_enabled"), 1, "a real change");
+        let mut lab = Lab::new();
+        lab.receive("adoption_key");
+        lab.receive("adoption_config");
+        assert_eq!(lab.receive("port6_fixed_speed"), 0, "another setting");
+        assert_eq!(lab.receive("port5_disabled"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_orders_nothing_by_itself() {
+        let mut lab = Lab::new();
+        lab.receive("adoption_key");
+        lab.receive("adoption_config");
+        assert_eq!(lab.receive("port5_disabled"), 1);
+        // The pending order is not kept, and the same configuration sent
+        // again after the restart is not a change.
+        let mut lab = lab.restart(true);
+        assert!(!lab.state.port_desired.as_ref().unwrap()[&5]);
+        assert_eq!(lab.receive("port5_disabled"), 0);
+        // A change made while the bridge was stopped is one.
+        let mut lab = lab.restart(true);
+        assert_eq!(lab.receive("port5_enabled"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_adoption_starts_from_a_new_baseline() {
+        // Forgotten in the controller while a port was disabled: the new
+        // configuration has every port enabled, which is not an order.
+        let mut lab = Lab::new();
+        lab.receive("adoption_key");
+        lab.receive("adoption_config");
+        lab.receive("port5_disabled");
+        assert_eq!(
+            lab.receive_json(serde_json::json!({"_type":"setdefault"})),
+            0
+        );
+        assert_eq!(lab.state.port_desired, None);
+        lab.receive("adoption_key");
+        assert_eq!(lab.receive("adoption_config"), 0);
+
+        // Same thing when the new key arrives without a `setdefault`.
+        assert_eq!(lab.receive("port5_disabled"), 1);
+        let rekey = serde_json::json!({"_type": "setparam",
+            "mgmt_cfg": "authkey=ffeeddccbbaa99887766554433221100\n"});
+        assert_eq!(lab.receive_json(rekey), 0, "pending order dropped");
+        assert_eq!(lab.receive("adoption_config"), 0);
+    }
+
+    #[tokio::test]
+    async fn enabling_control_later_starts_with_a_baseline() {
+        // Adopted by a read-only bridge, port 5 already disabled in UniFi.
+        let mut lab = Lab::new().restart(false);
+        lab.receive("adoption_key");
+        lab.receive("adoption_config");
+        assert_eq!(lab.receive("port5_disabled"), 0);
+        assert_eq!(lab.state.port_desired, None);
+        let version = lab.state.cfgversion.clone();
+        // Control enabled: the next configuration is only the baseline, and
+        // the reported version is left alone.
+        let mut lab = lab.restart(true);
+        assert_eq!(lab.state.cfgversion, version);
+        assert_eq!(lab.receive("port5_disabled"), 0);
+        assert_eq!(lab.receive("port5_enabled"), 1);
+        // Control disabled again: the baseline is forgotten.
+        let lab = lab.restart(false);
+        assert_eq!(lab.agent.store.load().unwrap().port_desired, None);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_cannot_be_recorded_is_dropped() {
+        let mut lab = Lab::new();
+        lab.receive("adoption_key");
+        lab.receive("adoption_config");
+        // The state file becomes unwritable (its directory is now a file).
+        let bad = lab.dir.path().join("file");
+        std::fs::write(&bad, b"x").unwrap();
+        lab.agent.store = StateStore::new(bad.join("state.json"));
+        assert_eq!(lab.receive("port5_disabled"), 0);
     }
 
     #[tokio::test]

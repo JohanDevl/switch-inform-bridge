@@ -13,6 +13,55 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+**Port control**, opt-in: enabling and disabling switch ports from UniFi
+Network. Without the new `[control]` section, the bridge stays read-only and
+sends the switch the same requests as 0.1.1, apart from the fix below.
+
+Tested on a real GS810EMX (firmware 1.7.1.3, UniFi Network 11.2.51): three ports
+with nothing plugged in, two of them with a label, were each disabled, then
+enabled again, and nothing else changed. Every write is checked by a read-back.
+Try it first on a port with nothing plugged in.
+
+### Added
+
+- `[control]` (`enabled`, `allowed_ports`): a port disabled or enabled in the
+  controller is disabled or enabled on the switch, for the listed ports only.
+  Off by default, GS810EMX only. The bridge refuses to start if the list
+  contains the uplink port, or if `inform.uplink_port` is not set explicitly.
+  Never list the port of the host running the bridge.
+- Only a change made in the controller leads to a write: adoption, restarts,
+  re-adoption and other settings never do. The last wanted states are kept in
+  `state_file` (0.1 ignores them). When enabling it on a bridge that is already
+  adopted, change any setting of the device once: the first configuration
+  received is only a baseline. Never restore an old `state_file` while port
+  control is enabled without removing `port_desired` from it: a port could be
+  disabled without any click.
+- Write sessions of their own, serialised with the reads: at most one write,
+  its content checked field by field, confirmed only by reading the page back.
+  One retry at most, 30 s between two write sessions, quick toggles grouped.
+- Port control locks itself until a restart if a write changed anything else,
+  or left the port in a state that was not asked for (a forced speed). When the
+  read-back fails, this is checked on the next page read, before another write.
+- Ports with a forced speed, or with a label that cannot be read whole and sent
+  back unchanged (shown in a form field or next to the port number, for
+  example), are refused.
+- With port control, the controller shows the administrative state read from
+  the switch, and the log tells at start-up which ports can be controlled, with
+  the label read for each: compare it with the switch's web UI.
+- The bridge informs the controller as soon as a write session ends, instead of
+  waiting for the interval the controller asked for.
+- `check` prints whether port control is enabled.
+- `fake_switch` example: a fake GS810EMX for tests and labs.
+
+### Fixed
+
+- No logout is sent any more when the switch closed the session by itself
+  during a read (it answers with its login page). That logout replayed a dead
+  token, which can freeze or reboot the switch. Every other path still logs
+  out, including when a port label looks like part of the login page.
+
 ## [0.1.1] - 2026-12-22
 
 Maintenance release, and the first one with a public repository. The switch
@@ -94,6 +143,7 @@ NETGEAR GS810EMX since 2026-12-21.
 - On a site with a UniFi OS gateway, the uplink rate the controller shows is
   computed by the gateway, not from the bridge's counters.
 
-[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/JohanDevl/switch-inform-bridge/releases/tag/v0.1.0

@@ -15,4 +15,4 @@
 - [ ] `cargo fmt`, `cargo clippy -D warnings` and `cargo test` pass
 - [ ] `CHANGELOG.md` updated under `Unreleased` (user-visible changes only)
 - [ ] Documentation values only (RFC 5737 IPs, `00:00:5e:00:53:xx` or `02:…` MACs): no real MAC, IP, password or serial
-- [ ] Driver changes keep the safety rules (allow-list, one login, deadline, logout on every path, ≤ 1 read/min, no write)
+- [ ] Driver changes keep the safety rules (allow-list, one login, deadline, logout on every path, ≤ 1 read/min, no write outside opt-in port control)

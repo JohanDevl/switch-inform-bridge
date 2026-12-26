@@ -1,0 +1,5 @@
+{
+  "_type": "setparam",
+  "mgmt_cfg": "capability=notif,fastapply-bg,notif-assoc-stat\nselfrun_guest_mode=pass\ncfgversion=0000000000000001\nled_enabled=true\nstun_url=stun://controller.example:3478/\nmgmt_url=https://controller.example:8443/manage/site/default\nauthkey=00112233445566778899aabbccddeeff\nuse_aes_gcm=true\nreport_crash=true\n",
+  "server_time_in_utc": "1797850000000"
+}

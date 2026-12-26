@@ -846,6 +846,7 @@ mod tests {
                     speed_mbps: 10_000,
                     full_duplex: true,
                     enabled: true,
+                    admin_read: None,
                     rx_bytes: 5,
                     tx_bytes: 6,
                     rx_crc_errors: 1,
@@ -904,6 +905,22 @@ mod tests {
         assert_eq!(v["uplink"], "eth0");
         assert_eq!(v["if_table"][0]["up"], true);
         assert_eq!(v["num_port"], 10);
+    }
+
+    #[test]
+    fn a_disabled_port_is_reported_as_disabled() {
+        let off = PortState {
+            enabled: false,
+            admin_read: Some(false),
+            ..port(3, false)
+        };
+        let c = cached(vec![port(1, true), port(2, false), off], vec![]);
+        let v = build(&id(), &hw(), &adopted(), Some(&c), 1);
+        let enable = |i: usize| v["port_table"][i]["enable"].clone();
+        assert_eq!(enable(0), true);
+        assert_eq!(enable(1), true, "down is not disabled");
+        assert_eq!(enable(2), false);
+        assert_eq!(enable(3), true, "not read: nothing says it is disabled");
     }
 
     #[test]

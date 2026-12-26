@@ -1,8 +1,10 @@
-//! Persistent adoption state (authkey, cipher, cfgversion).
+//! Persistent adoption state (authkey, cipher, cfgversion, and with port
+//! control the port states the controller last asked for).
 //!
 //! Stored as JSON in a file created with mode 0600 and replaced atomically.
 //! The authkey only ever leaves memory through this file.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,11 @@ pub struct AdoptionState {
     /// MAC the device key was issued for. `None` for files written before
     /// this field existed, and for a factory-default state.
     pub mac: Option<Mac>,
+    /// Last administrative state the controller asked for, per port (`true` =
+    /// enabled). Only kept with port control. `None`: no configuration received
+    /// yet, the next one is the baseline and changes nothing on the switch.
+    /// Cleared by anything that starts a new adoption.
+    pub port_desired: Option<BTreeMap<u16, bool>>,
 }
 
 impl Default for AdoptionState {
@@ -32,6 +39,7 @@ impl Default for AdoptionState {
             cfgversion: String::new(),
             adopted: false,
             mac: None,
+            port_desired: None,
         }
     }
 }
@@ -65,6 +73,9 @@ struct OnDisk {
     adopted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mac: Option<String>,
+    // Ignored by versions that do not know it: a rollback needs no edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port_desired: Option<BTreeMap<u16, bool>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +136,7 @@ impl StateStore {
                 ),
                 None => None,
             },
+            port_desired: d.port_desired,
         })
     }
 
@@ -169,6 +181,7 @@ impl StateStore {
             cfgversion: s.cfgversion.clone(),
             adopted: s.adopted,
             mac: s.mac.map(|m| m.to_string()),
+            port_desired: s.port_desired.clone(),
         };
         let json = serde_json::to_vec_pretty(&d).map_err(|e| io(std::io::Error::other(e)))?;
         if let Some(dir) = self.path.parent() {
@@ -223,9 +236,11 @@ mod tests {
             cfgversion: "abc".into(),
             adopted: true,
             mac: Some("02:00:00:00:00:01".parse().unwrap()),
+            port_desired: Some([(4, true), (5, false)].into()),
         };
         store.save(&st).unwrap();
         let back = store.load().unwrap();
+        assert_eq!(back.port_desired, st.port_desired);
         assert_eq!(back.mac, st.mac);
         assert_eq!(back.authkey, st.authkey);
         assert_eq!(back.cipher, Cipher::Gcm);
@@ -291,6 +306,11 @@ mod tests {
         let s = StateStore::new(&p).load().unwrap();
         assert!(s.adopted);
         assert_eq!(s.mac, None);
+        assert_eq!(s.port_desired, None);
+        // And without port control the file keeps its previous format.
+        let store = StateStore::new(&p);
+        store.save(&s).unwrap();
+        assert!(!fs::read_to_string(&p).unwrap().contains("port_desired"));
         assert_eq!(
             s.issued_for_other_mac("02:00:00:00:00:09".parse().unwrap()),
             None
