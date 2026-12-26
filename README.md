@@ -679,6 +679,11 @@ allowed_ports = [7, 8]
 * Start the bridge and read its log: after the first read, each allowed port is
   reported as `this port can be controlled`, or `CANNOT be controlled` with the
   reason. This check writes nothing.
+* **Bridge already adopted?** Change any setting of the device in UniFi once
+  (rename a port, for example) after enabling port control. The first
+  configuration the bridge receives only serves as its baseline: without this,
+  your first click on a port would be that one, and would not be applied. The
+  log says `port control has no baseline yet` until then.
 
 ### What triggers a write
 
@@ -709,9 +714,6 @@ flowchart TD
   nothing. A change made in UniFi while the bridge was stopped is applied when
   it comes back.
 * A missing or unreadable line never means "disabled".
-* When the bridge adopted by an earlier version starts with port control for
-  the first time, it asks the controller for its configuration to get the
-  baseline, a few seconds after the start.
 * If UniFi and the switch disagree (a port disabled in the switch's web UI, a
   different baseline), the bridge logs it once and **corrects nothing**.
 
@@ -903,7 +905,9 @@ Look at the log. `order REFUSED: this port is not in control.allowed_ports`:
 the port is not listed. `CANNOT be controlled`: the reason follows. `order
 FAILED`: the switch accepted the request but did not apply it; please open an
 issue. With no `order received` line at all, check that the log says `PORT
-CONTROL ENABLED` at start-up.
+CONTROL ENABLED` at start-up; if it also said `port control has no baseline
+yet`, your click was the baseline: put the port back to the state it has on the
+switch, then toggle it again.
 
 **UniFi and the switch disagree about a port.**
 The bridge never corrects a difference by itself (the log says `the

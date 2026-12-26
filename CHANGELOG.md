@@ -31,7 +31,9 @@ with nothing plugged in.
   contains the uplink port. Never list the port of the host running the bridge.
 - Only a change made in the controller leads to a write: adoption, restarts,
   re-adoption and other settings never do. The last wanted states are kept in
-  `state_file` (0.1 ignores them).
+  `state_file` (0.1 ignores them). When enabling it on a bridge that is already
+  adopted, change any setting of the device once: the first configuration
+  received is only a baseline.
 - Write sessions of their own, serialised with the reads: at most one write,
   its content checked field by field, confirmed only by reading the page back.
   One retry at most, 30 s between two write sessions, quick toggles grouped.

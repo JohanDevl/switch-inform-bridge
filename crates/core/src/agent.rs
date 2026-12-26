@@ -130,14 +130,15 @@ impl Agent {
         };
         match &state.port_desired {
             Some(desired) => control.set_desired(desired),
-            None if state.adopted => {
-                // Adopted before port control was enabled: the controller only
-                // sends its configuration when the reported version differs.
-                // Ask for it now, otherwise the first toggle would only serve
-                // as the baseline.
-                info!("asking the controller for its configuration (baseline of port control)");
-                state.cfgversion.clear();
-            }
+            // Adopted before port control was enabled. The controller only
+            // sends its configuration when something changes in it, and there
+            // is no reliable way to ask: Network 10.6 takes any version the
+            // device reports as its own.
+            None if state.adopted => warn!(
+                "port control has no baseline yet: the next configuration received only \
+                 serves as one. Change any setting of this device in the controller once \
+                 (e.g. a port name) before using port control"
+            ),
             None => {}
         }
     }
@@ -483,24 +484,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enabling_control_later_asks_for_the_configuration_once() {
-        // Adopted by a read-only bridge.
+    async fn enabling_control_later_starts_with_a_baseline() {
+        // Adopted by a read-only bridge, port 5 already disabled in UniFi.
         let mut lab = Lab::new().restart(false);
         lab.receive("adoption_key");
         lab.receive("adoption_config");
         assert_eq!(lab.receive("port5_disabled"), 0);
         assert_eq!(lab.state.port_desired, None);
         let version = lab.state.cfgversion.clone();
-        assert!(!version.is_empty());
-        // Control enabled: an unknown version is reported, so that the
-        // controller sends its configuration, which is the baseline.
+        // Control enabled: the next configuration is only the baseline, and
+        // the reported version is left alone.
         let mut lab = lab.restart(true);
-        assert_eq!(lab.state.cfgversion, "");
+        assert_eq!(lab.state.cfgversion, version);
         assert_eq!(lab.receive("port5_disabled"), 0);
         assert_eq!(lab.receive("port5_enabled"), 1);
-        // Next start: the baseline is known, nothing to ask.
-        let lab = lab.restart(true);
-        assert_ne!(lab.state.cfgversion, "");
         // Control disabled again: the baseline is forgotten.
         let lab = lab.restart(false);
         assert_eq!(lab.agent.store.load().unwrap().port_desired, None);
