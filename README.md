@@ -659,13 +659,14 @@ enabled = true
 allowed_ports = [7, 8]
 ```
 
-> **Status: not yet confirmed on real GS810EMX hardware.** The form the bridge
-> sends was documented and verified on a **GS110EMX**, a sibling with the same
-> web UI, by
+> **Status: tested on a real GS810EMX** (firmware 1.7.1.3, UniFi Network
+> 11.2.51): one port with nothing plugged in was disabled, then enabled again,
+> from UniFi. No other port changed and the switch stayed reachable throughout.
+> Other firmwares have not been tried, and the other models are not supported.
+> The form itself was first documented on a GS110EMX by
 > [`python-netgear-switch-library`](https://github.com/mithro/python-netgear-switch-library).
-> That the GS810EMX (firmware 1.7.1.3) accepts the same one is an
-> **assumption**. The bridge does not trust it: every write is checked by
-> reading the page back. Try it first on a port with nothing plugged in.
+> Every write is still checked by reading the page back. Try it first on a port
+> with nothing plugged in.
 
 ### Before you enable it
 
@@ -678,7 +679,10 @@ allowed_ports = [7, 8]
   refuses, `inform.uplink_port`, which must be set explicitly.
 * Start the bridge and read its log: after the first read, each allowed port is
   reported as `this port can be controlled`, or `CANNOT be controlled` with the
-  reason. This check writes nothing.
+  reason. This check writes nothing. The first message gives the `label` read
+  for the port: **compare it with the switch's web UI** before you use the port
+  in UniFi. If the switch shows a label and the log does not, take the port out
+  of the list and open an issue, since a write would erase that label.
 * **Bridge already adopted?** Change any setting of the device in UniFi once
   (rename a port, for example) after enabling port control. The first
   configuration the bridge receives only serves as its baseline: without this,
@@ -699,8 +703,8 @@ allowed_ports = [7, 8]
 UniFi Network has no "disable port 7" message: it sends its **whole**
 configuration again, at adoption and whenever any setting changes. In it, a
 disabled port has one more line, `switch.port.7.status=disabled`; an enabled
-port has none (observed with Network 10.6.109). The bridge therefore acts on
-**changes** only:
+port has none (observed with Network 10.6.109 and 11.2.51). The bridge
+therefore acts on **changes** only:
 
 ```mermaid
 flowchart TD
@@ -740,15 +744,17 @@ sequenceDiagram
     D->>SW: GET /iss/specific/port_settings.html
     Note over D: port already off: stop, log out.<br/>Forced speed, unknown value, label that cannot<br/>be read or echoed: refuse, log out
     D->>SW: POST /iss/specific/port_settings.html (once)
-    SW-->>D: SUCCESS (proves nothing)
+    SW-->>D: the port page, or SUCCESS (proves nothing)
     D->>SW: GET /iss/specific/port_settings.html (read-back)
     D->>SW: GET /iss/specific/logout.html
     D-->>P: confirmed, not applied, unexpected, or unknown
 ```
 
-* **Only the read-back confirms.** The switch answers `SUCCESS` even when it
-  applies nothing. "Enabled" means back to `Auto`: a port that comes back with
-  a forced speed is an error, not a success.
+* **Only the read-back confirms.** The GS810EMX answers the form with its port
+  page; the GS110EMX is documented to answer `SUCCESS`, even when it applies
+  nothing. The bridge accepts both as normal replies and as proof of nothing.
+  "Enabled" means back to `Auto`: a port that comes back with a forced speed is
+  an error, not a success.
 * **No loop.** A write that was not applied, or whose result is unknown (e.g. a
   timeout), is never sent again in the same session. The next regular read
   tells; if the port is still in the old state, the bridge tries **once** more,
@@ -760,7 +766,8 @@ sequenceDiagram
   control and label: both are echoed from the port's current row. A port with a
   forced speed (not `Auto`) is refused, since disabling it would lose that
   speed, and so is a port whose label the bridge is not sure to read whole
-  (shown in a form field, for example), since writing could erase it.
+  (shown in a form field or next to the port number, for example), since
+  writing could erase it.
 * **Any other change locks port control** until the bridge is restarted: a
   setting of another port, a label, a flow control, or the port itself in a
   state that is neither the old nor the requested one. If the read-back fails,
@@ -768,8 +775,15 @@ sequenceDiagram
   setting changed by hand in the switch's web UI in between locks it too. The
   log says `LOCKED` and lists the changes.
 * **UniFi shows the switch's real state**, never the requested one: if a write
-  fails, the port goes on being shown as it is. Allow up to about 40 s between
-  the click and the new state.
+  fails, the port goes on being shown as it is.
+* **Allow up to a minute** between the click and the new state in UniFi. In the
+  test above, the switch had applied the change, read-back included, 13 to 20 s
+  after the click, and UniFi showed it after 42 to 47 s. Most of the difference
+  was the wait for the next inform: the controller sets that interval, and was
+  asking for one every 26 to 28 s. Since that test, the bridge also informs as
+  soon as a write session ends, successful or not (one inform per session, at
+  least 3 s after the previous one). What this saves has not been measured on a
+  real switch.
 
 ### Turning it off
 
@@ -842,10 +856,10 @@ later). Do not run two tools that read the same switch.
   not applied (they are logged). Enabling and disabling a port is, if you
   [opt in](#port-control-opt-in). The controller may show settings that do not
   exist on the switch.
-* **Port control is an assumption on the GS810EMX** until it has been confirmed
-  on real hardware, and is not available for the other models. Without it, the
-  administrative state of the ports is not reported: a port disabled in the
-  switch's web UI is shown as enabled and down.
+* **Port control is for the GS810EMX only**, and was tested on one firmware
+  (1.7.1.3) and one unused port. Without it, the administrative state of the
+  ports is not reported: a port disabled in the switch's web UI is shown as
+  enabled and down.
 * **No MAC address table on the EMx.** The GS810EMX/EMx web UI has no MAC
   address table page: none in the NETGEAR user manuals (GS810EMX, GS110EMX),
   none in `py-netgear-plus`'s EMx pages, and the HOME page's "switch

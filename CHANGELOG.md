@@ -19,9 +19,10 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 Network. Without the new `[control]` section, the bridge stays read-only and
 sends the switch the same requests as 0.1.1, apart from the fix below.
 
-The form sent to the switch is documented on a GS110EMX; on the GS810EMX it is
-an assumption, checked by a read-back at every write. Try it first on a port
-with nothing plugged in.
+Tested on a real GS810EMX (firmware 1.7.1.3, UniFi Network 11.2.51): a port with
+nothing plugged in was disabled, then enabled again, and nothing else changed.
+Every write is checked by a read-back. Try it first on a port with nothing
+plugged in.
 
 ### Added
 
@@ -44,9 +45,13 @@ with nothing plugged in.
   or left the port in a state that was not asked for (a forced speed). When the
   read-back fails, this is checked on the next page read, before another write.
 - Ports with a forced speed, or with a label that cannot be read whole and sent
-  back unchanged, are refused.
+  back unchanged (shown in a form field or next to the port number, for
+  example), are refused.
 - With port control, the controller shows the administrative state read from
-  the switch, and the log tells at start-up which ports can be controlled.
+  the switch, and the log tells at start-up which ports can be controlled, with
+  the label read for each: compare it with the switch's web UI.
+- The bridge informs the controller as soon as a write session ends, instead of
+  waiting for the interval the controller asked for.
 - `check` prints whether port control is enabled.
 - `fake_switch` example: a fake GS810EMX for tests and labs.
 
@@ -55,7 +60,7 @@ with nothing plugged in.
 - No logout is sent any more when the switch closed the session by itself
   during a read (it answers with its login page). That logout replayed a dead
   token, which can freeze or reboot the switch. Every other path still logs
-  out.
+  out, including when a port label looks like part of the login page.
 
 ## [0.1.1] - 2026-12-22
 
