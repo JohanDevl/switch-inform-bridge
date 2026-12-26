@@ -744,6 +744,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_write_session_is_signalled_with_the_cache_up_to_date() {
+        let unknown = WriteOutcome::Uncertain("timeout".into());
+        for (script, enabled) in [(vec![], false), (vec![unknown], true)] {
+            let lab = control_lab(script);
+            let mut ended = lab.control.write_sessions();
+            secs(30).await;
+            assert!(!ended.has_changed().unwrap(), "no write yet");
+            lab.control.submit(&[(1, false)]);
+            tokio::time::timeout(Duration::from_secs(60), ended.changed())
+                .await
+                .expect("the end of the session is signalled")
+                .unwrap();
+            assert_eq!(lab.switch.kinds(), "rw");
+            let c = lab.cache.get().await.unwrap();
+            assert_eq!(c.snapshot.ports[0].enabled, enabled);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_failed_write_waits_for_a_read_and_is_retried_once() {
         for failure in [
             WriteOutcome::NotApplied,

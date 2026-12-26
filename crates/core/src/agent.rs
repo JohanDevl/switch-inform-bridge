@@ -28,7 +28,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_BACKOFF: Duration = Duration::from_secs(30);
 /// Delay before the immediate re-inform that follows a command
 /// (`setparam`, `upgrade`, `reboot`, `cmd`...). Long enough that a controller
-/// repeating a command cannot turn the loop into a fast ping-pong.
+/// repeating a command cannot turn the loop into a fast ping-pong. Also the
+/// shortest wait before the early inform that follows a write session.
 pub const INFORM_NOW_DELAY: Duration = Duration::from_secs(3);
 /// After this many immediate re-informs in a row, use the normal interval.
 pub const MAX_INFORM_NOW_STREAK: u32 = 3;
@@ -57,6 +58,21 @@ pub fn next_inform_delay(inform_now: bool, streak: &mut u32, interval: Duration)
         *streak = 0;
         interval
     }
+}
+
+/// Resolves once a write session has ended since the last inform, so that the
+/// controller sees the result without waiting for the interval it asked for,
+/// but not before [`INFORM_NOW_DELAY`]. Never resolves without port control.
+/// One early inform per write session at most, and those are themselves
+/// limited ([`crate::control::WRITE_GAP`]).
+async fn write_finished(sessions: Option<&mut watch::Receiver<u64>>) {
+    let earliest = tokio::time::Instant::now() + INFORM_NOW_DELAY;
+    if let Some(s) = sessions {
+        if s.changed().await.is_ok() {
+            return tokio::time::sleep_until(earliest).await;
+        }
+    }
+    std::future::pending().await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -238,6 +254,7 @@ impl Agent {
         let mut last_kind = String::new();
         let mut now_streak = 0u32;
         let mut paused = false;
+        let mut writes = self.control.as_ref().map(|c| c.write_sessions());
         loop {
             if *shutdown.borrow() {
                 break;
@@ -267,6 +284,11 @@ impl Agent {
             if id.inform_ip.is_empty() {
                 id.inform_ip = resolve_host_ip(&id.inform_url).await.unwrap_or_default();
             }
+            // This inform reports every write session that ended before it.
+            if let Some(w) = &mut writes {
+                w.mark_unchanged();
+            }
+            let mut informed = true;
             let delay = match self.inform_once(&client, &id, &state).await {
                 Ok(reply) => {
                     let out = self.process(&reply, &mut state, id.mac);
@@ -285,6 +307,7 @@ impl Agent {
                     warn!(error = %e, "inform failed");
                     last_kind.clear();
                     now_streak = 0;
+                    informed = false;
                     // Re-resolve the controller address next time (it may have moved).
                     if self.identity.inform_ip.is_empty() {
                         id.inform_ip.clear();
@@ -294,6 +317,8 @@ impl Agent {
             };
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
+                // Not after a failed inform: its back-off is kept.
+                _ = write_finished(writes.as_mut().filter(|_| informed)) => {}
                 _ = shutdown.changed() => {}
             }
         }

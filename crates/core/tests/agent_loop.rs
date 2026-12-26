@@ -10,12 +10,13 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use switch_inform_core::agent::Agent;
 use switch_inform_core::codec::{self, Cipher};
+use switch_inform_core::control::{Next, PortControl, SETTLE};
 use switch_inform_core::payload::DeviceIdentity;
 use switch_inform_core::poller::{self, PollPolicy, SnapshotCache};
 use switch_inform_core::state::StateStore;
 use switch_inform_core::{
     models, AuthKey, BackendError, HardwareInfo, PortMedia, PortSpec, PortState, SwitchBackend,
-    SwitchSnapshot, WriteReport,
+    SwitchSnapshot, WriteOutcome, WriteReport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -74,8 +75,13 @@ impl SwitchBackend for CountingBackend {
 }
 
 /// Minimal controller: first reply adopts (setparam with a device key and GCM,
-/// plus port config), then answers noop. Records what it decoded.
-async fn fake_controller(listener: TcpListener, seen: Arc<Mutex<Vec<(Cipher, Value)>>>) {
+/// plus port config), then answers noop. Without `adopt`, only noops. Records
+/// what it decoded.
+async fn fake_controller(
+    listener: TcpListener,
+    seen: Arc<Mutex<Vec<(Cipher, Value)>>>,
+    adopt: bool,
+) {
     let mut n = 0u32;
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
@@ -116,7 +122,7 @@ async fn fake_controller(listener: TcpListener, seen: Arc<Mutex<Vec<(Cipher, Val
             Cipher::Cbc
         };
         seen.lock().unwrap().push((cipher, json));
-        let reply = if n == 0 {
+        let reply = if adopt && n == 0 {
             json!({
                 "_type": "setparam",
                 "mgmt_cfg": format!("cfgversion=abc\nauthkey={DEVICE_KEY}\nuse_aes_gcm=true\n"),
@@ -169,7 +175,7 @@ async fn informs_with_empty_cache(stale_after: Duration, run_for: Duration) -> u
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/inform", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let ctrl = tokio::spawn(fake_controller(listener, seen.clone()));
+    let ctrl = tokio::spawn(fake_controller(listener, seen.clone(), true));
     let backend = CountingBackend {
         reads: AtomicU32::new(0),
         writes: AtomicU32::new(0),
@@ -205,12 +211,88 @@ async fn stale_cache_pauses_informs() {
     );
 }
 
+/// Informs that reached the controller 2 s, 4.5 s and 8 s after the first one,
+/// when a write session ends just after it. The normal interval is 10 s, the
+/// back-off after a failure 30 s.
+async fn informs_around_a_write(controller_fails: bool) -> [usize; 3] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/inform", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctrl = if controller_fails {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                seen.lock().unwrap().push((Cipher::Cbc, Value::Null));
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        })
+    } else {
+        tokio::spawn(fake_controller(listener, seen.clone(), false))
+    };
+    let backend = CountingBackend {
+        reads: AtomicU32::new(0),
+        writes: AtomicU32::new(0),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let control = Arc::new(PortControl::new([3]));
+    let mut a = agent(
+        url,
+        &backend,
+        SnapshotCache::new(),
+        &dir,
+        Duration::from_secs(3600),
+    );
+    a.control = Some(control.clone());
+    let (tx, rx) = watch::channel(false);
+    let h = tokio::spawn(Arc::new(a).run(rx));
+    while seen.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let first = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The end of a write session, as the poll task reports it.
+    control.submit(&[(3, false)]);
+    let on = PortState {
+        index: 3,
+        admin_read: Some(true),
+        ..Default::default()
+    };
+    let Next::Write(w) = control.next(tokio::time::Instant::now() + SETTLE, true, &[on]) else {
+        panic!("no write to make");
+    };
+    control.finish(w, &Ok(WriteOutcome::Confirmed));
+    let mut counts = [0; 3];
+    for (n, ms) in counts.iter_mut().zip([2000, 4500, 8000]) {
+        tokio::time::sleep_until(first + Duration::from_millis(ms)).await;
+        *n = seen.lock().unwrap().len();
+    }
+    tx.send(true).unwrap();
+    h.await.unwrap();
+    ctrl.abort();
+    counts
+}
+
+#[tokio::test]
+async fn the_end_of_a_write_session_brings_one_early_inform() {
+    let (normal, failing) =
+        tokio::join!(informs_around_a_write(false), informs_around_a_write(true));
+    // One, 3 s after the previous inform, then the normal interval again.
+    assert_eq!(normal, [1, 2, 2]);
+    // The back-off of an unreachable controller is not cut short.
+    assert_eq!(failing, [1, 1, 1]);
+}
+
 #[tokio::test]
 async fn the_agent_records_the_mac_its_key_was_issued_for() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/inform", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let ctrl = tokio::spawn(fake_controller(listener, seen.clone()));
+    let ctrl = tokio::spawn(fake_controller(listener, seen.clone(), true));
     let backend = CountingBackend {
         reads: AtomicU32::new(0),
         writes: AtomicU32::new(0),
@@ -295,7 +377,7 @@ async fn adoption_then_many_informs_use_cache_only() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/inform", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    tokio::spawn(fake_controller(listener, seen.clone()));
+    tokio::spawn(fake_controller(listener, seen.clone(), true));
 
     let backend = Arc::new(CountingBackend {
         reads: AtomicU32::new(0),
