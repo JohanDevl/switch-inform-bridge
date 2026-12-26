@@ -14,7 +14,8 @@
 //! * **logout always**: [`Session::finish`] consumes the session, so no request
 //!   can follow the logout (no token replay); if a session is dropped without
 //!   `finish` (task cancelled), `Drop` spawns the logout. Only exception: a
-//!   write session that the switch itself closed has nothing left to log out.
+//!   session that the switch itself closed (it answers with its login page)
+//!   has nothing left to log out, and its token must not be sent again.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,6 +99,11 @@ impl PortWrite {
             return Err(format!(
                 "unknown FLOW_CONTROL_MODE value {:?}",
                 w.flow_control
+            ));
+        }
+        if let Some(doubt) = &s.label_doubt {
+            return Err(format!(
+                "the port label cannot be read reliably, writing could erase it: {doubt}"
             ));
         }
         if !label_ok(&w.label) {
@@ -443,7 +449,8 @@ impl Session {
     }
 
     pub async fn interface_stats(&mut self) -> Result<String, BackendError> {
-        self.get_ok(PATH_INTERFACE_STATS).await
+        let body = self.get_ok(PATH_INTERFACE_STATS).await?;
+        self.still_open(body)
     }
 
     /// POST the port form, once. Returns the body of the reply, which proves
@@ -462,11 +469,11 @@ impl Session {
         self.still_open(r.body)
     }
 
-    /// In a write session, the login page as an answer means that the switch
+    /// After the login, the login page as an answer means that the switch
     /// already closed the session. Its token is dropped at once: sending it
     /// again, even to log out, would be the replay that can freeze the switch.
     fn still_open(&mut self, body: String) -> Result<String, BackendError> {
-        if self.write_target.is_some() && parse::is_login_page(&body) {
+        if parse::is_login_page(&body) {
             self.token = None;
             return Err(BackendError::Parse(
                 "the switch closed the session (login page received)".into(),

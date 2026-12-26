@@ -169,6 +169,30 @@ async fn logout_after_parse_error() {
 }
 
 #[tokio::test]
+async fn no_logout_once_the_switch_closed_the_session() {
+    // The login page instead of a data page, in its two forms: the token is
+    // dead, and a logout would replay it.
+    for page in [
+        "<html><input id='rand' value='1'></html>",
+        "<html><head><title>Redirect to Login</title></head></html>",
+    ] {
+        for (path, sent) in [(PATH_PORT_SETTINGS, 3), (PATH_INTERFACE_STATS, 4)] {
+            for control in [false, true] {
+                let t = Scripted::new(&[(path, Fault::Body(page))]);
+                let b = if control {
+                    controlled(t.clone())
+                } else {
+                    backend(t.clone())
+                };
+                assert!(matches!(b.read().await, Err(BackendError::Parse(_))));
+                assert_eq!(t.paths(), FULL[..sent]);
+                assert!(!b.last_report().unwrap().logout.attempted);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn logout_after_panic() {
     let t = Scripted::new(&[(PATH_INTERFACE_STATS, Fault::Panic)]);
     let b = backend(t.clone());

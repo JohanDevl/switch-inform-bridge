@@ -42,6 +42,8 @@ pub enum WriteFault {
     SessionLost,
     /// Applied, and the next port's label is overwritten.
     SideEffect,
+    /// Whatever is asked, the port ends up with a forced speed.
+    ForcedSpeed,
     /// Applied, then the page cannot be read back.
     ReadBackFails,
 }
@@ -58,6 +60,8 @@ pub struct Port {
 pub struct State {
     pub ports: Vec<Port>,
     pub fault: WriteFault,
+    /// Labels are shown in a text field instead of plain text.
+    pub labels_in_fields: bool,
     token: Option<String>,
     logins: u32,
     /// `METHOD path`, in order.
@@ -211,7 +215,7 @@ impl FakeSwitch {
                 if s.fault == WriteFault::ReadBackFails && !s.writes.is_empty() {
                     return (500, String::new(), None);
                 }
-                (200, port_settings(&s.ports), None)
+                (200, port_settings(&s.ports, s.labels_in_fields), None)
             }
             ("POST", "/iss/specific/port_settings.html") => {
                 s.writes.push(body.to_string());
@@ -229,6 +233,9 @@ impl FakeSwitch {
                 apply(&mut s.ports, params);
                 if s.fault == WriteFault::SideEffect {
                     s.ports[5].label = "oops".into();
+                }
+                if s.fault == WriteFault::ForcedSpeed {
+                    s.ports[4].mode = "5".into();
                 }
                 let delay = slow.filter(|_| s.fault == WriteFault::AppliedThenHangs);
                 (200, "SUCCESS".into(), delay)
@@ -313,7 +320,7 @@ fn escape(s: &str) -> String {
         .replace('>', "&#62;")
 }
 
-fn port_settings(ports: &[Port]) -> String {
+fn port_settings(ports: &[Port], labels_in_fields: bool) -> String {
     let mut out = String::from(
         "<html><body><form><input type=\"hidden\" name=\"PORT_NO\" value=\"\">\
          <input type=\"hidden\" name=\"PHYSICAL_MODE\" value=\"\"></form><table>\n",
@@ -332,6 +339,10 @@ fn port_settings(ports: &[Port]) -> String {
             (true, 1 | 2) => "10G Full",
             _ => "1000M Full",
         };
+        let mut label = escape(&p.label);
+        if labels_in_fields {
+            label = format!("<input type=\"text\" value=\"{label}\">");
+        }
         out.push_str(&format!(
             "<tr class=\"portID\">\n<td><input type=\"checkbox\" name=\"checkbox\" value=\"checked\"></td>\n\
              <td sel=\"text\">{n}\n<input type=\"hidden\" name=\"PORT_NO\" value=\"{n}\" ></td>\n\
@@ -340,7 +351,7 @@ fn port_settings(ports: &[Port]) -> String {
              <td sel=\"plain\">{speed}</td>\n\
              <td id=\"fc\" sel=\"select\">{}\n<input type=\"hidden\" name=\"FLOW_CONTROL_MODE\" value=\"{}\" ></td>\n\
              <td sel=\"plain\">9198</td>\n",
-            escape(&p.label),
+            label,
             if up { "Up" } else { "Down" },
             p.mode,
             if p.flow == "4" { "Enable" } else { "Disable" },

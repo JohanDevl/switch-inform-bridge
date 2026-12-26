@@ -269,7 +269,7 @@ async fn run(cfg: Config) -> Result<()> {
             firmware: cfg.inform.firmware.clone(),
             inform_url: cfg.inform.url.clone(),
             inform_ip: String::new(),
-            uplink_port: cfg.inform.uplink_port,
+            uplink_port: cfg.inform.uplink_port(),
             uplink_neighbor: cfg.uplink_neighbor(),
             static_clients: cfg.static_clients(),
         },

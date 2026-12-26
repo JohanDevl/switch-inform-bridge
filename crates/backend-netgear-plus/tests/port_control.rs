@@ -287,6 +287,151 @@ async fn an_unexpected_change_locks_port_control() {
     assert_clean(&sw);
 }
 
+fn assert_locked(r: Result<WriteReport, BackendError>) {
+    assert!(
+        matches!(&r, Err(BackendError::Refused(m)) if m.contains("locked")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_forced_speed_is_neither_a_success_nor_an_unapplied_write() {
+    for enable in [true, false] {
+        let sw = switch();
+        sw.state().port(5).mode = if enable { "6" } else { "1" }.into();
+        sw.state().fault = WriteFault::ForcedSpeed;
+        let b = control(&sw, &[5, 6]);
+        let r = b.set_port_enabled(5, enable).await.unwrap();
+        assert!(
+            matches!(&r.outcome, WriteOutcome::Unexpected(m) if m.contains("100M Full")),
+            "{r:?}"
+        );
+        assert_eq!(admin(&r, 5), None, "not the state of any order");
+        assert_eq!(requests(&sw), [GET_PORTS, POST_PORTS, GET_PORTS, LOGOUT]);
+        // Locked, for the other ports too, without opening a session.
+        assert_locked(b.set_port_enabled(6, false).await);
+        assert!(sw.state().requests.is_empty());
+        assert_clean(&sw);
+    }
+}
+
+/// A write on port 5 whose read-back fails, then `damage` found on the switch.
+async fn unverified_write(
+    enable: bool,
+    damage: fn(&mut fake_switch::State),
+) -> (FakeSwitch, NetgearPlusBackend) {
+    let sw = switch();
+    sw.state().port(5).mode = if enable { "6" } else { "1" }.into();
+    sw.state().fault = WriteFault::ReadBackFails;
+    let b = control(&sw, &[5, 7]);
+    let r = b.set_port_enabled(5, enable).await.unwrap();
+    assert!(matches!(r.outcome, WriteOutcome::Uncertain(_)));
+    {
+        let mut s = sw.state();
+        s.fault = WriteFault::None;
+        damage(&mut s);
+    }
+    requests(&sw);
+    (sw, b)
+}
+
+#[tokio::test]
+async fn a_side_effect_missed_by_the_read_back_is_caught_by_the_next_read() {
+    let (sw, b) = unverified_write(false, |s| s.port(6).label = "oops".into()).await;
+    // A read that does not get the port page verifies nothing yet.
+    sw.state().fault = WriteFault::ReadBackFails;
+    assert!(b.read().await.is_err());
+    sw.state().fault = WriteFault::None;
+    b.read().await.unwrap();
+    sw.state().requests.clear();
+    assert_locked(b.set_port_enabled(7, false).await);
+    assert!(sw.state().requests.is_empty());
+    assert!(b.read().await.is_ok(), "reads go on");
+    assert_clean(&sw);
+}
+
+#[tokio::test]
+async fn a_side_effect_missed_by_the_read_back_is_caught_before_the_next_write() {
+    let (sw, b) = unverified_write(false, |s| s.port(6).flow = "1".into()).await;
+    // A write session that fails before its form forgets nothing.
+    sw.state().fault = WriteFault::ReadBackFails;
+    assert!(matches!(
+        b.set_port_enabled(7, false).await,
+        Err(BackendError::Parse(_))
+    ));
+    sw.state().fault = WriteFault::None;
+    requests(&sw);
+    assert_locked(b.set_port_enabled(7, false).await);
+    // The page was read, no form was sent.
+    assert_eq!(requests(&sw), [GET_PORTS, LOGOUT]);
+    assert!(sw.state().enabled(7));
+    assert_clean(&sw);
+}
+
+#[tokio::test]
+async fn a_forced_speed_found_by_the_next_read_is_not_the_requested_state() {
+    let (sw, b) = unverified_write(true, |s| s.port(5).mode = "5".into()).await;
+    let snap = b.read().await.unwrap();
+    // "Enabled" here would settle the order as done.
+    assert_eq!(snap.ports[4].admin_read, None);
+    assert!(
+        snap.ports[4].enabled,
+        "still shown as the enabled port it is"
+    );
+    assert_locked(b.set_port_enabled(5, true).await);
+    assert_clean(&sw);
+}
+
+#[tokio::test]
+async fn an_unverified_write_without_side_effect_does_not_lock() {
+    // Applied, or not applied after all: both are normal.
+    for undo in [false, true] {
+        let damage = if undo {
+            |s: &mut fake_switch::State| s.port(5).mode = "1".into()
+        } else {
+            |_: &mut fake_switch::State| {}
+        };
+        let (sw, b) = unverified_write(false, damage).await;
+        let snap = b.read().await.unwrap();
+        assert_eq!(snap.ports[4].admin_read, Some(undo));
+        // Verified once: a later change by hand is not blamed on that write.
+        sw.state().port(6).label = "by hand".into();
+        let r = b.set_port_enabled(7, false).await.unwrap();
+        assert_eq!(r.outcome, WriteOutcome::Confirmed);
+        assert_clean(&sw);
+    }
+}
+
+#[tokio::test]
+async fn a_label_shown_in_a_form_field_is_never_erased() {
+    let sw = switch();
+    sw.state().labels_in_fields = true;
+    sw.state().port(5).label = "Media Streaming".into();
+    let b = control(&sw, &[5, 6]);
+    match b.set_port_enabled(5, false).await {
+        Err(BackendError::Refused(m)) => assert!(m.contains("Media Streaming"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(requests(&sw), [GET_PORTS, LOGOUT]);
+    assert_eq!(sw.state().port(5).label, "Media Streaming");
+    // An empty field holds nothing to lose.
+    let r = b.set_port_enabled(6, false).await.unwrap();
+    assert_eq!(r.outcome, WriteOutcome::Confirmed);
+    assert_clean(&sw);
+}
+
+#[tokio::test]
+async fn a_label_in_a_form_field_changed_on_another_port_locks() {
+    let sw = switch();
+    sw.state().labels_in_fields = true;
+    sw.state().port(5).label = String::new();
+    sw.state().port(6).label = "Gaming".into();
+    sw.state().fault = WriteFault::SideEffect;
+    let b = control(&sw, &[5]);
+    b.set_port_enabled(5, false).await.unwrap();
+    assert_locked(b.set_port_enabled(5, true).await);
+}
+
 #[tokio::test]
 async fn settings_that_cannot_be_sent_back_are_refused_before_writing() {
     type Edit = fn(&mut fake_switch::Port);

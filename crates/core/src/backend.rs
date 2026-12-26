@@ -124,6 +124,9 @@ pub enum WriteOutcome {
     AlreadySet,
     /// The write was sent but the read-back shows the old state.
     NotApplied,
+    /// The write was sent and the read-back shows neither the old state nor
+    /// the requested one (e.g. a forced speed). Never tried again.
+    Unexpected(String),
     /// The write was sent and its effect is unknown (no usable read-back).
     /// The next regular read tells.
     Uncertain(String),

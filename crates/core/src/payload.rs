@@ -908,6 +908,22 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_port_is_reported_as_disabled() {
+        let off = PortState {
+            enabled: false,
+            admin_read: Some(false),
+            ..port(3, false)
+        };
+        let c = cached(vec![port(1, true), port(2, false), off], vec![]);
+        let v = build(&id(), &hw(), &adopted(), Some(&c), 1);
+        let enable = |i: usize| v["port_table"][i]["enable"].clone();
+        assert_eq!(enable(0), true);
+        assert_eq!(enable(1), true, "down is not disabled");
+        assert_eq!(enable(2), false);
+        assert_eq!(enable(3), true, "not read: nothing says it is disabled");
+    }
+
+    #[test]
     fn before_first_read_all_ports_down_and_unadopted() {
         let v = build(&id(), &hw(), &AdoptionState::default(), None, 0);
         assert_eq!(v["default"], true);
