@@ -72,11 +72,11 @@ pub(crate) struct HttpTransport {
 }
 
 impl HttpTransport {
-    pub(crate) fn new(host: &str) -> Result<Self, TransportError> {
+    pub(crate) fn new(host: &str, user_agent: &str) -> Result<Self, TransportError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0) // one TCP connection per request, nothing kept open
-            .user_agent("Mozilla/5.0 (switch-inform-bridge; read-only)")
+            .user_agent(user_agent)
             .build()
             .map_err(|e| TransportError::Other(e.to_string()))?;
         Ok(Self {
@@ -86,13 +86,29 @@ impl HttpTransport {
     }
 }
 
+/// Form encoding of the page's own script: spaces as `%20`, not `+`, which a
+/// small web server may store literally in a port label.
+pub(crate) fn form_body(params: &[(&'static str, String)]) -> String {
+    let mut url = reqwest::Url::parse("http://form.invalid/").expect("constant URL");
+    url.query_pairs_mut().extend_pairs(params);
+    // A literal plus sign is already `%2B` here.
+    url.query().unwrap_or_default().replace('+', "%20")
+}
+
 #[async_trait]
 impl Transport for HttpTransport {
     async fn send(&self, req: &Request) -> Result<Response, TransportError> {
         let url = format!("{}{}", self.base, req.path);
         let mut rb = match req.method {
             Method::Get => self.client.get(&url).query(&req.params),
-            Method::Post => self.client.post(&url).form(&req.params),
+            Method::Post => self
+                .client
+                .post(&url)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(form_body(&req.params)),
         };
         if let Some(c) = &req.cookie {
             rb = rb.header(reqwest::header::COOKIE, format!("gambitCookie={c}"));

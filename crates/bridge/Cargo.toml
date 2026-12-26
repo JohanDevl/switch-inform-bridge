@@ -1,6 +1,6 @@
 [package]
 name = "switch-inform-bridge"
-description = "Shows a non-UniFi managed switch in a UniFi Network controller by speaking the inform protocol on its behalf (read-only)."
+description = "Shows a non-UniFi managed switch in a UniFi Network controller by speaking the inform protocol on its behalf (read-only by default)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -13,6 +13,35 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+**Port control**, opt-in: enabling and disabling switch ports from UniFi
+Network. Without the new `[control]` section, the bridge stays read-only and
+sends the switch the same requests as 0.1.1.
+
+The form sent to the switch is documented on a GS110EMX; on the GS810EMX it is
+an assumption, checked by a read-back at every write. Try it first on a port
+with nothing plugged in.
+
+### Added
+
+- `[control]` (`enabled`, `allowed_ports`): a port disabled or enabled in the
+  controller is disabled or enabled on the switch, for the listed ports only.
+  Off by default, GS810EMX only. The bridge refuses to start if the list
+  contains the uplink port. Never list the port of the host running the bridge.
+- Only a change made in the controller leads to a write: adoption, restarts,
+  re-adoption and other settings never do. The last wanted states are kept in
+  `state_file` (0.1 ignores them). When enabling it on a bridge that is already
+  adopted, change any setting of the device once: the first configuration
+  received is only a baseline.
+- Write sessions of their own, serialised with the reads: at most one write,
+  its content checked field by field, confirmed only by reading the page back.
+  One retry at most, 30 s between two write sessions, quick toggles grouped.
+- With port control, the controller shows the administrative state read from
+  the switch, and the log tells at start-up which ports can be controlled.
+- `check` prints whether port control is enabled.
+- `fake_switch` example: a fake GS810EMX for tests and labs.
+
 ## [0.1.1] - 2026-12-22
 
 Maintenance release, and the first one with a public repository. The switch
@@ -94,6 +123,7 @@ NETGEAR GS810EMX since 2026-12-21.
 - On a site with a UniFi OS gateway, the uplink rate the controller shows is
   computed by the gateway, not from the bridge's counters.
 
-[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/JohanDevl/switch-inform-bridge/releases/tag/v0.1.0

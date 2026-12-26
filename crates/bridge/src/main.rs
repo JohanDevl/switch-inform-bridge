@@ -1,5 +1,5 @@
 //! `switch-inform-bridge`: make a non-UniFi switch appear in a UniFi Network
-//! controller, read-only.
+//! controller. Read-only, unless port control is enabled.
 
 mod config;
 mod drivers;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use switch_inform_core::agent::Agent;
+use switch_inform_core::control::PortControl;
 use switch_inform_core::models::{self, UnifiModel};
 use switch_inform_core::payload::DeviceIdentity;
 use switch_inform_core::poller::{self, PollPolicy, SnapshotCache};
@@ -24,7 +25,7 @@ use crate::config::Config;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Show a non-UniFi switch in a UniFi Network controller (read-only)."
+    about = "Show a non-UniFi switch in a UniFi Network controller (read-only by default)."
 )]
 struct Cli {
     /// Path to the TOML configuration.
@@ -57,6 +58,12 @@ async fn main() -> Result<()> {
     let cfg = Config::load(&cli.config)?;
     // Port-layout checks (static clients on existing ports); no I/O.
     cfg.validate_hardware(&drivers::hardware(&cfg)?)?;
+    if cfg.control.enabled && !drivers::supports_port_control(&cfg)? {
+        bail!(
+            "control.enabled: port control is not available for {}",
+            cfg.switch.model
+        );
+    }
     match cli.cmd.unwrap_or(Cmd::Run) {
         Cmd::Check => check(&cfg),
         Cmd::ReadOnce => read_once(&cfg).await,
@@ -114,6 +121,10 @@ fn check(cfg: &Config) -> Result<()> {
                 .map(|n| format!(" ({n})"))
                 .unwrap_or_default()
         );
+    }
+    match cfg.controlled_ports() {
+        Some(ports) => println!("  port control: ENABLED for ports {ports:?}"),
+        None => println!("  port control: off (read-only)"),
     }
     Ok(())
 }
@@ -215,8 +226,23 @@ async fn run(cfg: Config) -> Result<()> {
         unifi_model = model.code,
         poll_interval_s = cfg.poll.interval_secs,
         lab_fixtures = cfg.switch.fixtures_dir.is_some(),
-        "starting (read-only: controller configuration is never applied)"
+        "starting ({})",
+        if cfg.control.enabled {
+            "port control enabled: only enabling/disabling the allowed ports is applied"
+        } else {
+            "read-only: controller configuration is never applied"
+        }
     );
+    let control = cfg
+        .controlled_ports()
+        .map(|ports| Arc::new(PortControl::new(ports)));
+    if let Some(c) = &control {
+        warn!(
+            allowed_ports = ?c.allowed(),
+            "PORT CONTROL ENABLED: the controller can disable these ports of the switch; \
+             the port of the host running this bridge must not be one of them"
+        );
+    }
     if !cfg.inform.static_clients.is_empty() {
         info!(
             count = cfg.inform.static_clients.len(),
@@ -227,10 +253,11 @@ async fn run(cfg: Config) -> Result<()> {
     let cache = SnapshotCache::new();
     let (tx, rx) = watch::channel(false);
     let policy = PollPolicy::new(cfg.poll_interval(), cfg.max_backoff());
-    let poll = tokio::spawn(poller::run(
+    let poll = tokio::spawn(poller::run_with_control(
         d.backend.clone(),
         cache.clone(),
         policy,
+        control.clone(),
         rx.clone(),
     ));
     let agent = Arc::new(Agent {
@@ -251,6 +278,7 @@ async fn run(cfg: Config) -> Result<()> {
         store,
         started: Instant::now(),
         stale_after: policy.stale_after(cfg.poll.stale_after_intervals),
+        control,
     });
     let inform = tokio::spawn(agent.run(rx));
 
@@ -259,7 +287,7 @@ async fn run(cfg: Config) -> Result<()> {
         .context("installing signal handlers")?;
     info!("shutdown requested: waiting for any switch session to finish (logout)");
     let _ = tx.send(true);
-    // The poller finishes the read in progress (bounded by the backend deadline
+    // The poller finishes the session in progress (bounded by the backend deadline
     // plus logout) before exiting.
     if tokio::time::timeout(Duration::from_secs(30), poll)
         .await

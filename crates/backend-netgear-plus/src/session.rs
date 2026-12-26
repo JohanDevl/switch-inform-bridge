@@ -5,11 +5,16 @@
 //!
 //! * **allow-list**: only the five `(method, path)` pairs below can be sent;
 //!   paths are `&'static str` constants, so no caller can build another URL;
-//! * **one POST** per session (the login) - never a second login, never a form;
-//! * **deadline**: after it, every request except the logout is refused;
+//! * **one POST** per session (the login) - never a second login;
+//! * **port write, opt-in**: a session opened with [`Session::for_port_write`]
+//!   may send one more POST, the port form, once, after the login, with a
+//!   content that is checked field by field ([`PortWrite::check`]);
+//! * **deadline**: after it, every request except the logout is refused, and a
+//!   write is only sent if there is time left to read the result back;
 //! * **logout always**: [`Session::finish`] consumes the session, so no request
 //!   can follow the logout (no token replay); if a session is dropped without
-//!   `finish` (task cancelled), `Drop` spawns the logout.
+//!   `finish` (task cancelled), `Drop` spawns the logout. Only exception: a
+//!   write session that the switch itself closed has nothing left to log out.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +34,7 @@ pub const PATH_PORT_SETTINGS: &str = "/iss/specific/port_settings.html";
 pub const PATH_INTERFACE_STATS: &str = "/iss/specific/interface_stats.html";
 pub const PATH_LOGOUT: &str = "/iss/specific/logout.html";
 
-/// The complete allow-list.
+/// The complete allow-list of a read session.
 pub const ALLOWED: [(Method, &str); 5] = [
     (Method::Get, PATH_LOGIN_PAGE),
     (Method::Post, PATH_LOGIN),
@@ -38,10 +43,155 @@ pub const ALLOWED: [(Method, &str); 5] = [
     (Method::Get, PATH_LOGOUT),
 ];
 
+/// The only request a port write session may send on top of [`ALLOWED`].
+pub const ALLOWED_PORT_WRITE: (Method, &str) = (Method::Post, PATH_PORT_SETTINGS);
+
+/// Longest port label the switch's page accepts.
+pub const MAX_LABEL: usize = 20;
+
+/// Enable or disable one port.
+///
+/// The page has no on/off control: a port is disabled through its "Speed"
+/// setting. Its script always sends the port's label and flow control along,
+/// so both are echoed from the port's current row, never guessed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortWrite {
+    pub port: u16,
+    pub enabled: bool,
+    pub flow_control: String,
+    pub label: String,
+}
+
+impl PortWrite {
+    /// Prepare the write from the port's current settings. Fails when the form
+    /// could not be sent back without changing something else.
+    pub fn from_settings(
+        port: u16,
+        enabled: bool,
+        s: &parse::PortSettings,
+    ) -> Result<Self, String> {
+        match s.enabled() {
+            None => {
+                return Err(format!(
+                    "cannot read the administrative state (PHYSICAL_MODE {:?}, text {:?})",
+                    s.physical_mode, s.physical_mode_text
+                ))
+            }
+            Some(true) if s.physical_mode.as_deref() != Some(parse::PHYSICAL_MODE_AUTO) => {
+                return Err(format!(
+                    "the port has a forced speed ({}), which disabling and enabling it would lose; set it to Auto on the switch first",
+                    s.physical_mode_text
+                ))
+            }
+            Some(_) => {}
+        }
+        let w = Self {
+            port,
+            enabled,
+            flow_control: s
+                .flow_control
+                .clone()
+                .ok_or("the page gives no FLOW_CONTROL_MODE value for this port")?,
+            label: s.label.clone(),
+        };
+        if !matches!(w.flow_control.as_str(), "1" | "4") {
+            return Err(format!(
+                "unknown FLOW_CONTROL_MODE value {:?}",
+                w.flow_control
+            ));
+        }
+        if !label_ok(&w.label) {
+            return Err(format!(
+                "the port label {:?} cannot be sent back safely (plain ASCII, {MAX_LABEL} characters at most)",
+                w.label
+            ));
+        }
+        Ok(w)
+    }
+
+    /// Form fields in the page's order. The session token is added by
+    /// [`Session::send`].
+    fn form(&self) -> Vec<(&'static str, String)> {
+        vec![
+            // The page sends a list of ports, each FOLLOWED by a semicolon. A
+            // bare number is answered with a success and applies nothing.
+            ("PORT_NO", format!("{};", self.port)),
+            ("PORT_DESCRIPTION", self.label.clone()),
+            (
+                "PORT_CTRL_MODE",
+                if self.enabled { "1" } else { "3" }.into(),
+            ),
+            ("PORT_CTRL_DUPLEX", "0".into()),
+            ("PORT_CTRL_SPEED", "0".into()),
+            ("FLOW_CONTROL_MODE", self.flow_control.clone()),
+            ("ACTION", "apply".into()),
+        ]
+    }
+
+    /// Guard on the content of the form, independent from [`PortWrite::form`]:
+    /// these fields only, in this order, for the port and state the session was
+    /// opened for.
+    fn check(
+        port: u16,
+        enabled: bool,
+        params: &[(&'static str, String)],
+    ) -> Result<(), &'static str> {
+        const FIELDS: [&str; 7] = [
+            "PORT_NO",
+            "PORT_DESCRIPTION",
+            "PORT_CTRL_MODE",
+            "PORT_CTRL_DUPLEX",
+            "PORT_CTRL_SPEED",
+            "FLOW_CONTROL_MODE",
+            "ACTION",
+        ];
+        if !params.iter().map(|(k, _)| *k).eq(FIELDS) {
+            return Err("unexpected form fields");
+        }
+        let v = |i: usize| params[i].1.as_str();
+        if v(0).strip_suffix(';') != Some(port.to_string().as_str()) {
+            return Err("PORT_NO is not the port of this session");
+        }
+        if !label_ok(v(1)) {
+            return Err("invalid PORT_DESCRIPTION");
+        }
+        if v(2) != if enabled { "1" } else { "3" } {
+            return Err("PORT_CTRL_MODE is not the state of this session");
+        }
+        if v(3) != "0" || v(4) != "0" || v(6) != "apply" {
+            return Err("unexpected form value");
+        }
+        if !matches!(v(5), "1" | "4") {
+            return Err("unknown FLOW_CONTROL_MODE");
+        }
+        Ok(())
+    }
+}
+
+fn label_ok(label: &str) -> bool {
+    label.len() <= MAX_LABEL && label.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub request_timeout: Duration,
     pub deadline: Duration,
+}
+
+impl Limits {
+    /// Limits of a port write session: it sends one request more than a read,
+    /// so its deadline is one request timeout longer (12 s by default).
+    pub fn for_port_write(self) -> Self {
+        Self {
+            deadline: self.deadline + self.request_timeout,
+            ..self
+        }
+    }
+
+    /// Longest time one request can take (see [`Session::send`]).
+    fn hard_timeout(&self) -> Duration {
+        self.request_timeout + Duration::from_millis(500)
+    }
 }
 
 impl Default for Limits {
@@ -90,9 +240,14 @@ pub struct Session {
     login_sent: bool,
     finished: bool,
     log: Vec<RequestLog>,
+    /// Port and state this session may write, if any.
+    write_target: Option<(u16, bool)>,
+    /// The port form was handed to the transport: it may have been applied.
+    write_sent: bool,
 }
 
 impl Session {
+    /// A read-only session.
     pub fn new(transport: Arc<dyn Transport>, limits: Limits) -> Self {
         Self {
             transport,
@@ -103,12 +258,65 @@ impl Session {
             login_sent: false,
             finished: false,
             log: Vec::new(),
+            write_target: None,
+            write_sent: false,
         }
     }
 
-    fn check(&mut self, method: &Method, path: &'static str) -> Result<(), BackendError> {
+    /// A session that may also send the port form once, for this port and this
+    /// state only.
+    pub fn for_port_write(
+        transport: Arc<dyn Transport>,
+        limits: Limits,
+        port: u16,
+        enabled: bool,
+    ) -> Self {
+        let mut s = Self::new(transport, limits);
+        s.write_target = Some((port, enabled));
+        s
+    }
+
+    pub fn write_sent(&self) -> bool {
+        self.write_sent
+    }
+
+    /// Guard of the port form. Marks it as sent when it passes.
+    fn check_port_write(&mut self, params: &[(&'static str, String)]) -> Result<(), BackendError> {
+        let refuse = |m: &str| Err(BackendError::Guard(format!("port write refused: {m}")));
+        let Some((port, enabled)) = self.write_target else {
+            return refuse("read-only session");
+        };
+        if self.write_sent {
+            return refuse("already sent in this session");
+        }
+        if self.token.is_none() {
+            return refuse("not logged in");
+        }
+        if let Err(m) = PortWrite::check(port, enabled, params) {
+            return refuse(m);
+        }
+        // Keep enough time to read the result back.
+        if self.started.elapsed() + self.limits.hard_timeout() > self.limits.deadline {
+            return Err(BackendError::Deadline);
+        }
+        self.write_sent = true;
+        self.posts += 1;
+        Ok(())
+    }
+
+    fn check(
+        &mut self,
+        method: &Method,
+        path: &'static str,
+        params: &[(&'static str, String)],
+    ) -> Result<(), BackendError> {
         if self.finished {
             return Err(BackendError::Guard("session already closed".into()));
+        }
+        if self.write_target.is_some()
+            && (method, path) == (&ALLOWED_PORT_WRITE.0, ALLOWED_PORT_WRITE.1)
+        {
+            return self.check_port_write(params);
         }
         if !ALLOWED.iter().any(|(m, p)| m == method && *p == path) {
             return Err(BackendError::Guard(format!(
@@ -135,10 +343,15 @@ impl Session {
         path: &'static str,
         mut params: Vec<(&'static str, String)>,
     ) -> Result<Response, BackendError> {
-        self.check(&method, path)?;
+        self.check(&method, path, &params)?;
         let cookie = self.token.as_ref().map(|t| t.expose().to_string());
-        if let (Some(t), Method::Get) = (&self.token, &method) {
-            params.push(("Gambit", t.expose().to_string()));
+        if let Some(t) = &self.token {
+            let gambit = ("Gambit", t.expose().to_string());
+            match method {
+                Method::Get => params.push(gambit),
+                // First field of the page's form.
+                Method::Post => params.insert(0, gambit),
+            }
         }
         let req = Request {
             method: method.clone(),
@@ -149,11 +362,8 @@ impl Session {
         };
         let t0 = Instant::now();
         // Hard bound in case the transport ignores its timeout.
-        let res = match tokio::time::timeout(
-            self.limits.request_timeout + Duration::from_millis(500),
-            self.transport.send(&req),
-        )
-        .await
+        let res = match tokio::time::timeout(self.limits.hard_timeout(), self.transport.send(&req))
+            .await
         {
             Ok(r) => r,
             Err(_) => Err(TransportError::Timeout),
@@ -228,11 +438,41 @@ impl Session {
     }
 
     pub async fn port_settings(&mut self) -> Result<String, BackendError> {
-        self.get_ok(PATH_PORT_SETTINGS).await
+        let body = self.get_ok(PATH_PORT_SETTINGS).await?;
+        self.still_open(body)
     }
 
     pub async fn interface_stats(&mut self) -> Result<String, BackendError> {
         self.get_ok(PATH_INTERFACE_STATS).await
+    }
+
+    /// POST the port form, once. Returns the body of the reply, which proves
+    /// nothing: read the page back. Any error after [`Session::write_sent`]
+    /// became true means that the result is unknown.
+    pub async fn write_port(&mut self, w: &PortWrite) -> Result<String, BackendError> {
+        let r = self
+            .send(ALLOWED_PORT_WRITE.0, ALLOWED_PORT_WRITE.1, w.form())
+            .await?;
+        if r.status != 200 {
+            return Err(BackendError::Parse(format!(
+                "port write: HTTP {}",
+                r.status
+            )));
+        }
+        self.still_open(r.body)
+    }
+
+    /// In a write session, the login page as an answer means that the switch
+    /// already closed the session. Its token is dropped at once: sending it
+    /// again, even to log out, would be the replay that can freeze the switch.
+    fn still_open(&mut self, body: String) -> Result<String, BackendError> {
+        if self.write_target.is_some() && parse::is_login_page(&body) {
+            self.token = None;
+            return Err(BackendError::Parse(
+                "the switch closed the session (login page received)".into(),
+            ));
+        }
+        Ok(body)
     }
 
     /// Log out (if logged in) and close the session. Consumes `self`: nothing
@@ -375,6 +615,140 @@ mod guard_tests {
         // The allow-list is checked first: the refused POST was not counted.
         assert_eq!(s.posts, 0);
         s.finish().await;
+    }
+
+    async fn write_session(port: u16, enabled: bool) -> (Arc<Recorder>, Session) {
+        let (t, _) = session();
+        let mut s = Session::for_port_write(t.clone(), Limits::default(), port, enabled);
+        let (rand, _) = s.login_page().await.unwrap();
+        s.login(&pw(), &rand).await.unwrap();
+        (t, s)
+    }
+
+    fn write(port: u16, enabled: bool) -> PortWrite {
+        PortWrite {
+            port,
+            enabled,
+            flow_control: "4".into(),
+            label: "desk".into(),
+        }
+    }
+
+    fn port_forms(t: &Recorder) -> usize {
+        seen(t)
+            .iter()
+            .filter(|r| **r == (Method::Post, PATH_PORT_SETTINGS))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_read_only_session_cannot_send_the_port_form() {
+        let (t, mut s) = session();
+        let (rand, _) = s.login_page().await.unwrap();
+        s.login(&pw(), &rand).await.unwrap();
+        assert!(matches!(
+            s.write_port(&write(5, false)).await,
+            Err(BackendError::Guard(ref m)) if m.contains("not allow-listed")
+        ));
+        assert_eq!(port_forms(&t), 0);
+        assert!(!s.write_sent());
+        s.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_port_form_is_sent_once_and_only_after_the_login() {
+        let (t, _) = session();
+        let mut s = Session::for_port_write(t.clone(), Limits::default(), 5, false);
+        assert!(matches!(
+            s.write_port(&write(5, false)).await,
+            Err(BackendError::Guard(ref m)) if m.contains("not logged in")
+        ));
+        let (t, mut s) = write_session(5, false).await;
+        s.write_port(&write(5, false)).await.unwrap();
+        assert!(s.write_sent());
+        assert!(matches!(
+            s.write_port(&write(5, false)).await,
+            Err(BackendError::Guard(ref m)) if m.contains("already sent")
+        ));
+        // Nor a second login.
+        assert!(s.login(&pw(), "0").await.is_err());
+        assert_eq!(port_forms(&t), 1);
+        assert_eq!(s.finish().await.posts, 2);
+    }
+
+    #[tokio::test]
+    async fn the_content_of_the_port_form_is_checked() {
+        let good = write(5, false).form();
+        let with = |i: usize, v: &str| {
+            let mut f = good.clone();
+            f[i].1 = v.to_string();
+            f
+        };
+        let mut extra = good.clone();
+        extra.push(("REBOOT", "1".into()));
+        let mut twice = good.clone();
+        twice.push(good[0].clone());
+        let bad = [
+            write(6, false).form(), // another port
+            write(5, true).form(),  // another state
+            with(0, "5"),
+            with(0, "5;6;"),
+            with(0, "05;"),
+            with(0, ""),
+            with(1, "a label longer than 20"),
+            with(1, "line\nbreak"),
+            with(2, "2"),
+            with(3, "1"),
+            with(4, "3"),
+            with(5, ""),
+            with(5, "2"),
+            with(6, "reset"),
+            good[..6].to_vec(),
+            Vec::new(),
+            extra,
+            twice,
+        ];
+        let (t, mut s) = write_session(5, false).await;
+        for form in bad {
+            let err = s
+                .send(Method::Post, PATH_PORT_SETTINGS, form.clone())
+                .await
+                .err();
+            assert!(
+                matches!(err, Some(BackendError::Guard(_))),
+                "{form:?}: {err:?}"
+            );
+        }
+        assert_eq!(port_forms(&t), 0);
+        assert!(!s.write_sent());
+        // Other pages stay out of reach.
+        assert!(s
+            .send(Method::Post, PATH_INTERFACE_STATS, good.clone())
+            .await
+            .is_err());
+        s.send(Method::Post, PATH_PORT_SETTINGS, good)
+            .await
+            .unwrap();
+        assert_eq!(port_forms(&t), 1);
+        s.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_write_without_time_to_read_it_back() {
+        let limits = Limits::default().for_port_write();
+        assert_eq!(limits.deadline, Duration::from_secs(12));
+        let (t, _) = session();
+        let mut s = Session::for_port_write(t.clone(), limits, 5, false);
+        let (rand, _) = s.login_page().await.unwrap();
+        s.login(&pw(), &rand).await.unwrap();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert!(matches!(
+            s.write_port(&write(5, false)).await,
+            Err(BackendError::Deadline)
+        ));
+        assert!(!s.write_sent());
+        assert_eq!(port_forms(&t), 0);
+        assert!(s.finish().await.logout.attempted);
     }
 
     #[tokio::test]

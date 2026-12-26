@@ -1,6 +1,6 @@
 [package]
 name = "switch-inform-netgear-plus"
-description = "Read-only backend for NETGEAR Smart Managed Plus switches (EMx family: GS810EMX, GS110EMX, XS512EM)."
+description = "Backend for NETGEAR Smart Managed Plus switches (EMx family: GS810EMX, GS110EMX, XS512EM). Read-only by default."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,6 +22,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

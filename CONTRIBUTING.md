@@ -38,9 +38,12 @@ cargo test --workspace --locked
 The bridge talks to production switches with fragile web UIs. A change to a
 driver must keep: a fixed allow-list of requests, a single login per session,
 a hard deadline, a logout on every path, and at most one read per minute.
-The project is read-only: do not add a write path without discussing its
-design in an issue first. Test against fixtures (`switch.fixtures_dir`), and
-never against someone else's hardware.
+The project is read-only by default. The only write path, enabling and
+disabling a port, is opt-in, limited to listed ports, sent at most once per
+session, checked field by field before it leaves and confirmed by a read-back:
+keep all of that. Do not add another write path without discussing its design
+in an issue first. Test against fixtures (`switch.fixtures_dir`) or the
+`fake_switch` example, and never against someone else's hardware.
 
 ## Releases (maintainer)
 

@@ -273,6 +273,66 @@ fn models() {
     assert!(EmxModel::Gs810emx.tested() && !EmxModel::Gs110emx.tested());
 }
 
+fn controlled(t: Arc<Scripted>) -> NetgearPlusBackend {
+    backend(t).with_port_control([5].into()).unwrap()
+}
+
+#[tokio::test]
+async fn port_control_does_not_change_the_read_session() {
+    let t = Scripted::new(&[]);
+    let b = controlled(t.clone());
+    let snap = b.read().await.unwrap();
+    assert_eq!(t.paths(), FULL);
+    assert_eq!(b.last_report().unwrap().posts, 1);
+    assert!(snap.ports.iter().all(|p| p.admin_read == Some(true)));
+}
+
+#[tokio::test]
+async fn a_write_session_stops_before_the_login_on_another_model() {
+    let t = Scripted::new(&[(
+        PATH_LOGIN_PAGE,
+        Fault::Body("<title>NETGEAR GS110EMX</title><input id='rand' value='1'>"),
+    )]);
+    let b = controlled(t.clone());
+    assert!(matches!(
+        b.set_port_enabled(5, false).await,
+        Err(BackendError::Guard(_))
+    ));
+    assert_eq!(t.paths(), [PATH_LOGIN_PAGE]);
+}
+
+#[tokio::test]
+async fn a_write_session_needs_the_model_to_be_announced() {
+    let t = Scripted::new(&[(PATH_LOGIN_PAGE, Fault::Body("<input id='rand' value='1'>"))]);
+    let b = controlled(t.clone());
+    assert!(matches!(
+        b.set_port_enabled(5, false).await,
+        Err(BackendError::Refused(_))
+    ));
+    assert_eq!(t.paths().last(), Some(&PATH_LOGOUT));
+    assert!(!t.paths().contains(&PATH_PORT_SETTINGS));
+}
+
+#[tokio::test]
+async fn a_write_session_logs_out_after_any_failure() {
+    for fault in [
+        Fault::Panic,
+        Fault::Timeout,
+        Fault::Status(500),
+        Fault::Body("<html></html>"),
+    ] {
+        let t = Scripted::new(&[(PATH_PORT_SETTINGS, fault)]);
+        let b = controlled(t.clone());
+        // The first page already fails: an error, because nothing was sent.
+        assert!(b.set_port_enabled(5, false).await.is_err());
+        assert_eq!(
+            t.paths(),
+            [PATH_LOGIN_PAGE, PATH_LOGIN, PATH_PORT_SETTINGS, PATH_LOGOUT]
+        );
+        assert_eq!(b.last_report().unwrap().posts, 1);
+    }
+}
+
 #[tokio::test]
 async fn backend_declares_no_write_capability() {
     let b = backend(Scripted::new(&[]));

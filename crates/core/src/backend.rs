@@ -1,11 +1,11 @@
 //! The driver interface every switch family implements.
 //!
 //! A backend *describes* the hardware (port count, media, maximum speed per
-//! port) and *reads* its live state. Write operations exist on the trait only
-//! so the shape of a future "step 2" is fixed: they all default to
-//! [`BackendError::Unsupported`], no backend implements them and nothing in the
-//! bridge calls them. There is no configuration switch to enable writes; adding
-//! one is part of the step 2 design and review.
+//! port) and *reads* its live state. The only write operation a backend may
+//! implement today is [`SwitchBackend::set_port_enabled`]. It is off unless the
+//! configuration enables it (`[control]`) and the backend was built with an
+//! explicit list of ports; every other write defaults to
+//! [`BackendError::Unsupported`] and nothing in the bridge calls it.
 
 use std::time::SystemTime;
 
@@ -65,8 +65,14 @@ pub struct PortState {
     /// Negotiated speed in Mbit/s (0 when down).
     pub speed_mbps: u32,
     pub full_duplex: bool,
-    /// Administrative state if known.
+    /// Administrative state reported to the controller. Drivers that do not
+    /// read it report `true`.
     pub enabled: bool,
+    /// Administrative state actually read from the device. `None` when the
+    /// driver does not read it (always the case without port control) or
+    /// cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_read: Option<bool>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_crc_errors: u64,
@@ -97,7 +103,8 @@ pub struct SwitchSnapshot {
     pub uptime_s: Option<u64>,
 }
 
-/// Write capabilities a backend may advertise (all false in this release).
+/// Write capabilities of a backend instance. Only `port_enable` can be true
+/// in this release, and only when the backend was built with port control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteCapabilities {
     pub port_enable: bool,
@@ -106,6 +113,33 @@ pub struct WriteCapabilities {
     pub reboot: bool,
 }
 
+/// What a [`SwitchBackend::set_port_enabled`] session led to, once it logged in
+/// and got far enough to know. Only the read-back counts: the device's own
+/// "success" reply is never taken as a confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The write was sent and the read-back shows the requested state.
+    Confirmed,
+    /// The port already was in the requested state: nothing was sent.
+    AlreadySet,
+    /// The write was sent but the read-back shows the old state.
+    NotApplied,
+    /// The write was sent and its effect is unknown (no usable read-back).
+    /// The next regular read tells.
+    Uncertain(String),
+}
+
+/// Result of one write session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteReport {
+    pub outcome: WriteOutcome,
+    /// Ports as last seen during the session: link and administrative state
+    /// only, counters are not read and left at 0. Empty when unknown.
+    pub observed: Vec<PortState>,
+}
+
+/// Errors of a session. For `set_port_enabled`, an error always means that
+/// **no write was sent** (otherwise: [`WriteOutcome::Uncertain`]).
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
     #[error("switch unreachable: {0}")]
@@ -120,6 +154,9 @@ pub enum BackendError {
     Deadline,
     #[error("operation not supported by this backend")]
     Unsupported,
+    /// The write cannot be made safely; trying again would not help.
+    #[error("write refused: {0}")]
+    Refused(String),
 }
 
 /// Driver for one switch family.
@@ -129,7 +166,11 @@ pub enum BackendError {
 /// * the session is closed (logout) before `read` returns, on every path;
 /// * bounded duration (per-request timeout and global deadline).
 ///
-/// The bridge calls `read` only from its single poll task, never per inform.
+/// The same rules apply to [`SwitchBackend::set_port_enabled`], which must also
+/// send at most one write per session and never send it twice.
+///
+/// The bridge calls both only from its single poll task, never per inform and
+/// never concurrently.
 #[async_trait]
 pub trait SwitchBackend: Send + Sync {
     /// Static hardware description (no I/O).
@@ -143,12 +184,17 @@ pub trait SwitchBackend: Send + Sync {
         WriteCapabilities::default()
     }
 
-    /// Step 2 placeholder: enable/disable a port. Not implemented by any backend.
-    async fn set_port_enabled(&self, _port: u16, _enabled: bool) -> Result<(), BackendError> {
+    /// Enable or disable one port, in one complete session: login, check the
+    /// current state, at most one write, read back, logout.
+    async fn set_port_enabled(
+        &self,
+        _port: u16,
+        _enabled: bool,
+    ) -> Result<WriteReport, BackendError> {
         Err(BackendError::Unsupported)
     }
 
-    /// Step 2 placeholder: set native/tagged VLANs. Not implemented by any backend.
+    /// Placeholder: set native/tagged VLANs. Not implemented by any backend.
     async fn set_port_vlans(
         &self,
         _port: u16,
