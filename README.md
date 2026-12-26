@@ -799,7 +799,7 @@ sequenceDiagram
     D->>SW: GET /iss/specific/port_settings.html
     D->>SW: GET /iss/specific/interface_stats.html
     D->>SW: GET /iss/specific/logout.html
-    Note over D,SW: once logged in, the logout is sent on every path:<br/>success, error, timeout, panic, cancelled read
+    Note over D,SW: once logged in, the logout is sent on every path:<br/>success, error, timeout, panic, cancelled read<br/>(unless the switch already closed the session)
     D-->>P: snapshot or error
 ```
 
@@ -815,9 +815,9 @@ sequenceDiagram
 * **Logout on every path**: after success, errors, timeouts and panics; a
   cancelled read spawns its logout from `Drop`, and `SIGTERM` waits for the
   session to finish. The session token is never reused after the logout. **One
-  exception**, in a write session: if the switch answers with its login page,
-  it has already closed the session. No logout is sent then, since it would
-  replay a dead token.
+  exception**: if the switch answers a request with its login page, it has
+  already closed the session. No logout is sent then, since it would replay a
+  dead token.
 * **Hard deadline per session**: 8 s for a read, 12 s for a write session (it
   sends one request more). After it, only the logout may be sent. The port form
   is not sent either if there is not enough time left to read the result back.

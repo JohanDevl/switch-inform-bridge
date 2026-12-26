@@ -17,7 +17,7 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 **Port control**, opt-in: enabling and disabling switch ports from UniFi
 Network. Without the new `[control]` section, the bridge stays read-only and
-sends the switch the same requests as 0.1.1.
+sends the switch the same requests as 0.1.1, apart from the fix below.
 
 The form sent to the switch is documented on a GS110EMX; on the GS810EMX it is
 an assumption, checked by a read-back at every write. Try it first on a port
@@ -49,6 +49,13 @@ with nothing plugged in.
   the switch, and the log tells at start-up which ports can be controlled.
 - `check` prints whether port control is enabled.
 - `fake_switch` example: a fake GS810EMX for tests and labs.
+
+### Fixed
+
+- No logout is sent any more when the switch closed the session by itself
+  during a read (it answers with its login page). That logout replayed a dead
+  token, which can freeze or reboot the switch. Every other path still logs
+  out.
 
 ## [0.1.1] - 2026-12-22
 

@@ -3,8 +3,9 @@
 //!
 //! A read is one short web session: `GET /` (login page, `rand`), one
 //! `POST /homepage.html` (login), `GET port_settings.html`,
-//! `GET interface_stats.html`, then `GET logout.html`, always. See
-//! `src/session.rs` for the safety rules. The session and transport modules
+//! `GET interface_stats.html`, then `GET logout.html`, always (unless the
+//! switch itself closed the session). See `src/session.rs` for the safety
+//! rules. The session and transport modules
 //! are private: callers only get [`NetgearPlusBackend`], so no request can be
 //! built outside the guarded session.
 //!
