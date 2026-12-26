@@ -19,10 +19,10 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 Network. Without the new `[control]` section, the bridge stays read-only and
 sends the switch the same requests as 0.1.1, apart from the fix below.
 
-Tested on a real GS810EMX (firmware 1.7.1.3, UniFi Network 11.2.51): a port with
-nothing plugged in was disabled, then enabled again, and nothing else changed.
-Every write is checked by a read-back. Try it first on a port with nothing
-plugged in.
+Tested on a real GS810EMX (firmware 1.7.1.3, UniFi Network 11.2.51): three ports
+with nothing plugged in, two of them with a label, were each disabled, then
+enabled again, and nothing else changed. Every write is checked by a read-back.
+Try it first on a port with nothing plugged in.
 
 ### Added
 

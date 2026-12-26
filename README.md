@@ -660,8 +660,9 @@ allowed_ports = [7, 8]
 ```
 
 > **Status: tested on a real GS810EMX** (firmware 1.7.1.3, UniFi Network
-> 11.2.51): one port with nothing plugged in was disabled, then enabled again,
-> from UniFi. No other port changed and the switch stayed reachable throughout.
+> 11.2.51): three ports with nothing plugged in, two of them with a label, were
+> each disabled, then enabled again, through UniFi. The labels were kept, no
+> other port changed and the switch stayed reachable throughout.
 > Other firmwares have not been tried, and the other models are not supported.
 > The form itself was first documented on a GS110EMX by
 > [`python-netgear-switch-library`](https://github.com/mithro/python-netgear-switch-library).
@@ -776,14 +777,12 @@ sequenceDiagram
   log says `LOCKED` and lists the changes.
 * **UniFi shows the switch's real state**, never the requested one: if a write
   fails, the port goes on being shown as it is.
-* **Allow up to a minute** between the click and the new state in UniFi. In the
-  test above, the switch had applied the change, read-back included, 13 to 20 s
-  after the click, and UniFi showed it after 42 to 47 s. Most of the difference
-  was the wait for the next inform: the controller sets that interval, and was
-  asking for one every 26 to 28 s. Since that test, the bridge also informs as
-  soon as a write session ends, successful or not (one inform per session, at
-  least 3 s after the previous one). What this saves has not been measured on a
-  real switch.
+* **Allow about half a minute** between the change in UniFi and the new state
+  shown there: 21 to 27 s in the test above, longer when several changes follow
+  each other (30 s at least between two write sessions). The bridge informs the
+  controller as soon as a write session ends, successful or not (one inform per
+  session, at least 3 s after the previous one), instead of waiting for the
+  interval the controller asked for.
 
 ### Turning it off
 
@@ -857,7 +856,7 @@ later). Do not run two tools that read the same switch.
   [opt in](#port-control-opt-in). The controller may show settings that do not
   exist on the switch.
 * **Port control is for the GS810EMX only**, and was tested on one firmware
-  (1.7.1.3) and one unused port. Without it, the administrative state of the
+  (1.7.1.3) and three unused ports. Without it, the administrative state of the
   ports is not reported: a port disabled in the switch's web UI is shown as
   enabled and down.
 * **No MAC address table on the EMx.** The GS810EMX/EMx web UI has no MAC
