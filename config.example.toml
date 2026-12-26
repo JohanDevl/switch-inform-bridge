@@ -26,7 +26,7 @@ mac = "02:00:00:00:00:01"
 ip = "192.0.2.10"                      # IP shown in the controller (usually the switch's)
 hostname = "gs810emx"
 unifi_model = "auto"                   # or an explicit code, e.g. "USLP8P"
-uplink_port = 1
+uplink_port = 1                        # port cabled to the gateway / upstream switch; required with [control]
 state_file = "/data/state.json"        # adoption key, created with mode 0600
 
 # Optional: the device at the other end of the uplink cable, reported to the
@@ -56,7 +56,8 @@ state_file = "/data/state.json"        # adoption key, created with mode 0600
 # Without this section the bridge is read-only. Nothing else is ever applied.
 # uplink_port is refused here. NEVER list the port of the host this bridge runs
 # on (nor a port leading to it): once disabled, it could not be enabled again
-# from the controller. See "Port control" in the README before enabling.
+# from the controller. See "Port control" in the README before enabling, also
+# for why an old state_file must never be restored while this is enabled.
 # [control]
 # enabled = true
 # allowed_ports = [7, 8]               # only these ports can be switched

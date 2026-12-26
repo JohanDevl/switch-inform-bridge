@@ -100,6 +100,11 @@ impl PortWrite {
                 w.flow_control
             ));
         }
+        if let Some(doubt) = &s.label_doubt {
+            return Err(format!(
+                "the port label cannot be read reliably, writing could erase it: {doubt}"
+            ));
+        }
         if !label_ok(&w.label) {
             return Err(format!(
                 "the port label {:?} cannot be sent back safely (plain ASCII, {MAX_LABEL} characters at most)",

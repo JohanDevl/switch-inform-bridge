@@ -125,9 +125,79 @@ struct Control {
     /// Set when a write changed something it should not have: no more writes
     /// until the bridge is restarted.
     locked: AtomicBool,
+    /// Last write sent, until a read of the page shows what it did.
+    unverified: Mutex<Option<SentWrite>>,
+    /// The port a write left in neither its old nor the requested state. Its
+    /// administrative state is then given as unknown, so that a forced speed
+    /// never passes for the "enabled" that was asked for.
+    odd_port: Mutex<Option<u16>>,
     /// Per allowed port, why it cannot be written now (`None`: it can). Kept
     /// to log each change once.
     readiness: Mutex<BTreeMap<u16, Option<String>>>,
+}
+
+/// A write, and the settings of every port just before it.
+struct SentWrite {
+    port: u16,
+    enabled: bool,
+    before: Vec<PortStatusRow>,
+}
+
+impl Control {
+    /// Compare the page with what it was before the last write, if that was
+    /// not done yet. Locks port control on any effect the write should not
+    /// have had.
+    fn verify_last_write(&self, now: &[PortStatusRow]) {
+        let Some(w) = self.unverified.lock().ok().and_then(|mut w| w.take()) else {
+            return;
+        };
+        let changes = unexpected_changes(&w, now);
+        if changes.is_empty() {
+            return;
+        }
+        self.locked.store(true, Ordering::SeqCst);
+        let odd = now
+            .iter()
+            .zip(&w.before)
+            .any(|(a, b)| a.port == w.port && !w.expects(b, a));
+        if let (true, Ok(mut p)) = (odd, self.odd_port.lock()) {
+            *p = Some(w.port);
+        }
+        error!(
+            port = w.port,
+            ?changes,
+            "settings changed that this write should not have touched: port control is \
+             LOCKED until the bridge is restarted; check these ports in the switch's web UI"
+        );
+    }
+
+    fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
+    }
+
+    fn is_odd(&self, port: u16) -> bool {
+        self.odd_port.lock().is_ok_and(|p| *p == Some(port))
+    }
+}
+
+impl SentWrite {
+    /// The written port may only be in its old state or in the requested one.
+    fn expects(&self, before: &PortStatusRow, after: &PortStatusRow) -> bool {
+        after.settings.is_set_to(self.enabled) || same_speed_setting(before, after)
+    }
+}
+
+fn same_speed_setting(a: &PortStatusRow, b: &PortStatusRow) -> bool {
+    let (a, b) = (&a.settings, &b.settings);
+    a.physical_mode == b.physical_mode && a.physical_mode_text == b.physical_mode_text
+}
+
+fn locked() -> BackendError {
+    BackendError::Refused(
+        "port control is locked since a write had an unexpected effect; restart the bridge \
+         once the switch's settings are checked"
+            .into(),
+    )
 }
 
 const USER_AGENT_READ_ONLY: &str = "Mozilla/5.0 (switch-inform-bridge; read-only)";
@@ -171,6 +241,8 @@ impl NetgearPlusBackend {
         self.control = Some(Control {
             allowed,
             locked: AtomicBool::new(false),
+            unverified: Mutex::new(None),
+            odd_port: Mutex::new(None),
             readiness: Mutex::new(BTreeMap::new()),
         });
         Ok(self)
@@ -234,7 +306,11 @@ impl NetgearPlusBackend {
     fn port_state(&self, row: &PortStatusRow) -> PortState {
         // Without port control the administrative state is not reported, as
         // in the read-only versions.
-        let admin_read = self.control.as_ref().and_then(|_| row.settings.enabled());
+        let admin_read = self
+            .control
+            .as_ref()
+            .filter(|c| !c.is_odd(row.port))
+            .and_then(|_| row.settings.enabled());
         PortState {
             index: row.port,
             up: row.up,
@@ -278,6 +354,9 @@ impl NetgearPlusBackend {
     async fn read_pages(&self, s: &mut Session) -> Result<SwitchSnapshot, BackendError> {
         let model_read = self.log_in(s).await?;
         let status = self.port_rows(s).await?;
+        if let Some(c) = &self.control {
+            c.verify_last_write(&status);
+        }
         self.log_readiness(&status);
         let ports = self.model.port_count();
         let stats_html = s.interface_stats().await?;
@@ -318,6 +397,10 @@ impl NetgearPlusBackend {
             ));
         }
         let before = self.port_rows(s).await?;
+        control.verify_last_write(&before);
+        if control.is_locked() {
+            return Err(locked());
+        }
         let row = find_row(&before, port)?;
         let write = PortWrite::from_settings(port, enabled, &row.settings)
             .map_err(BackendError::Refused)?;
@@ -328,7 +411,22 @@ impl NetgearPlusBackend {
             });
         }
         info!(port, enabled, "writing the port setting");
-        let reply = s.write_port(&write).await?;
+        // Kept until the page is read again, by this session or a later one.
+        if let Ok(mut w) = control.unverified.lock() {
+            *w = Some(SentWrite {
+                port,
+                enabled,
+                before: before.clone(),
+            });
+        }
+        let reply = s.write_port(&write).await;
+        if !s.write_sent() {
+            // Refused by the session's guard: there is nothing to verify.
+            if let Ok(mut w) = control.unverified.lock() {
+                *w = None;
+            }
+        }
+        let reply = reply?;
         if reply.trim() != "SUCCESS" {
             // Not an error yet: the read-back decides.
             warn!(
@@ -338,20 +436,17 @@ impl NetgearPlusBackend {
             );
         }
         let after = self.port_rows(s).await?;
-        let side_effects = unexpected_changes(&before, &after, port);
-        if !side_effects.is_empty() {
-            control.locked.store(true, Ordering::SeqCst);
-            error!(
-                port,
-                changes = ?side_effects,
-                "the write changed settings it should not have: port control is LOCKED until \
-                 the bridge is restarted; check these ports in the switch's web UI"
-            );
-        }
-        let outcome = match find_row(&after, port)?.settings.enabled() {
-            Some(e) if e == enabled => WriteOutcome::Confirmed,
-            Some(_) => WriteOutcome::NotApplied,
-            None => WriteOutcome::Uncertain("the read-back has no readable state".into()),
+        control.verify_last_write(&after);
+        let now = find_row(&after, port)?;
+        let outcome = if now.settings.is_set_to(enabled) {
+            WriteOutcome::Confirmed
+        } else if same_speed_setting(find_row(&before, port)?, now) {
+            WriteOutcome::NotApplied
+        } else {
+            WriteOutcome::Unexpected(format!(
+                "PHYSICAL_MODE {:?}, text {:?}",
+                now.settings.physical_mode, now.settings.physical_mode_text
+            ))
         };
         Ok(WriteReport {
             outcome,
@@ -384,16 +479,21 @@ fn find_row(rows: &[PortStatusRow], port: u16) -> Result<&PortStatusRow, Backend
         .ok_or_else(|| BackendError::Refused(format!("port {port} is not on the switch's page")))
 }
 
-/// Settings that differ between two reads of the page, apart from the
-/// administrative state of `port`. Link state and speed are not settings.
-fn unexpected_changes(before: &[PortStatusRow], after: &[PortStatusRow], port: u16) -> Vec<String> {
+/// Settings that changed since the write, apart from the written port going
+/// to the requested state. Link state and speed are not settings.
+fn unexpected_changes(w: &SentWrite, after: &[PortStatusRow]) -> Vec<String> {
     let mut out = Vec::new();
-    for (b, a) in before.iter().zip(after) {
-        let (b, a, n) = (&b.settings, &a.settings, b.port);
-        if n != port && b.physical_mode != a.physical_mode {
+    for (before, after) in w.before.iter().zip(after) {
+        let speed_ok = if before.port == w.port {
+            w.expects(before, after)
+        } else {
+            before.settings.physical_mode == after.settings.physical_mode
+        };
+        let (b, a, n) = (&before.settings, &after.settings, before.port);
+        if !speed_ok {
             out.push(format!(
-                "port {n} speed setting: {:?} -> {:?}",
-                b.physical_mode_text, a.physical_mode_text
+                "port {n} speed setting: {:?} ({:?}) -> {:?} ({:?})",
+                b.physical_mode_text, b.physical_mode, a.physical_mode_text, a.physical_mode
             ));
         }
         if b.flow_control != a.flow_control {
@@ -402,8 +502,12 @@ fn unexpected_changes(before: &[PortStatusRow], after: &[PortStatusRow], port: u
                 b.flow_control, a.flow_control
             ));
         }
-        if b.label != a.label {
-            out.push(format!("port {n} label: {:?} -> {:?}", b.label, a.label));
+        if (&b.label, &b.label_doubt) != (&a.label, &a.label_doubt) {
+            out.push(format!(
+                "port {n} label: {:?} -> {:?}",
+                b.label_doubt.as_ref().unwrap_or(&b.label),
+                a.label_doubt.as_ref().unwrap_or(&a.label)
+            ));
         }
     }
     out
@@ -453,12 +557,8 @@ impl SwitchBackend for NetgearPlusBackend {
                 "port {port} is not in the list of allowed ports"
             )));
         }
-        if control.locked.load(Ordering::SeqCst) {
-            return Err(BackendError::Refused(
-                "port control is locked since a write had an unexpected effect; restart the \
-                 bridge once the switch's settings are checked"
-                    .into(),
-            ));
+        if control.is_locked() {
+            return Err(locked());
         }
         let Ok(_guard) = self.busy.try_lock() else {
             return Err(BackendError::Guard(

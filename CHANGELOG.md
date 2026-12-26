@@ -28,15 +28,23 @@ with nothing plugged in.
 - `[control]` (`enabled`, `allowed_ports`): a port disabled or enabled in the
   controller is disabled or enabled on the switch, for the listed ports only.
   Off by default, GS810EMX only. The bridge refuses to start if the list
-  contains the uplink port. Never list the port of the host running the bridge.
+  contains the uplink port, or if `inform.uplink_port` is not set explicitly.
+  Never list the port of the host running the bridge.
 - Only a change made in the controller leads to a write: adoption, restarts,
   re-adoption and other settings never do. The last wanted states are kept in
   `state_file` (0.1 ignores them). When enabling it on a bridge that is already
   adopted, change any setting of the device once: the first configuration
-  received is only a baseline.
+  received is only a baseline. Never restore an old `state_file` while port
+  control is enabled without removing `port_desired` from it: a port could be
+  disabled without any click.
 - Write sessions of their own, serialised with the reads: at most one write,
   its content checked field by field, confirmed only by reading the page back.
   One retry at most, 30 s between two write sessions, quick toggles grouped.
+- Port control locks itself until a restart if a write changed anything else,
+  or left the port in a state that was not asked for (a forced speed). When the
+  read-back fails, this is checked on the next page read, before another write.
+- Ports with a forced speed, or with a label that cannot be read whole and sent
+  back unchanged, are refused.
 - With port control, the controller shows the administrative state read from
   the switch, and the log tells at start-up which ports can be controlled.
 - `check` prints whether port control is enabled.

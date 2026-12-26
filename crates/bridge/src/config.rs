@@ -106,9 +106,9 @@ pub struct InformCfg {
     /// Firmware version reported to the controller.
     #[serde(default = "default_firmware")]
     pub firmware: String,
-    /// Uplink port (1-based).
-    #[serde(default = "default_uplink")]
-    pub uplink_port: u16,
+    /// Uplink port (1-based), 1 if absent. Required by port control. Use
+    /// [`InformCfg::uplink_port`].
+    pub uplink_port: Option<u16>,
     /// Adoption state file (holds the device key, created 0600).
     pub state_file: PathBuf,
     /// Device on the other end of the uplink cable (optional), reported to
@@ -118,6 +118,12 @@ pub struct InformCfg {
     /// cannot read its MAC table: this list is declarative, see README.
     #[serde(default)]
     pub static_clients: Vec<StaticClientCfg>,
+}
+
+impl InformCfg {
+    pub fn uplink_port(&self) -> u16 {
+        self.uplink_port.unwrap_or(1)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,9 +190,6 @@ pub const DEFAULT_FIRMWARE: &str = "7.6.11.17272";
 fn default_firmware() -> String {
     DEFAULT_FIRMWARE.into()
 }
-fn default_uplink() -> u16 {
-    1
-}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -214,7 +217,7 @@ impl Config {
         if self.poll.stale_after_intervals < 2 {
             bail!("poll.stale_after_intervals must be >= 2");
         }
-        if self.inform.uplink_port == 0 {
+        if self.inform.uplink_port() == 0 {
             bail!("inform.uplink_port is 1-based");
         }
         if let Some(n) = &self.inform.uplink_neighbor {
@@ -263,7 +266,7 @@ impl Config {
             if c.port == 0 {
                 bail!("inform.static_clients: {who}: port is 1-based");
             }
-            if c.port == self.inform.uplink_port {
+            if c.port == self.inform.uplink_port() {
                 bail!(
                     "inform.static_clients: {who} is on uplink_port {}: clients upstream \
                      of the switch must not be declared behind it",
@@ -285,7 +288,7 @@ impl Config {
             if *port == 0 {
                 bail!("control.allowed_ports: ports are 1-based");
             }
-            if *port == self.inform.uplink_port {
+            if *port == self.inform.uplink_port() {
                 bail!(
                     "control.allowed_ports contains port {port}, the uplink port \
                      (inform.uplink_port): disabling it would cut the switch off from the \
@@ -295,6 +298,13 @@ impl Config {
             if c.allowed_ports[..i].contains(port) {
                 bail!("control.allowed_ports: port {port} is listed more than once");
             }
+        }
+        if c.enabled && self.inform.uplink_port.is_none() {
+            bail!(
+                "control.enabled needs inform.uplink_port to be set explicitly: it is the \
+                 port cabled to the gateway or upstream switch, which the bridge must \
+                 never disable, so it is not guessed"
+            );
         }
         if c.enabled && c.allowed_ports.is_empty() {
             bail!("control.enabled needs at least one port in control.allowed_ports");
@@ -491,6 +501,30 @@ mod tests {
         let text = format!("{text}\n[control]\nenabled = true\nallowed_ports = [9]\n");
         let cfg: Config = toml::from_str(&text).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn port_control_needs_an_explicit_uplink_port() {
+        let parse = |text: &str, control: &str| -> Config {
+            toml::from_str(&format!("{text}\n[control]\n{control}\n")).unwrap()
+        };
+        let implicit: Vec<&str> = EXAMPLE
+            .lines()
+            .filter(|l| !l.starts_with("uplink_port"))
+            .collect();
+        let implicit = implicit.join("\n");
+        assert_ne!(implicit.lines().count(), EXAMPLE.lines().count());
+        let on = "enabled = true\nallowed_ports = [5]";
+        let err = parse(&implicit, on).validate().unwrap_err().to_string();
+        assert!(err.contains("inform.uplink_port"), "{err}");
+        assert!(err.contains("explicitly"), "{err}");
+        parse(EXAMPLE, on).validate().unwrap();
+        // Without port control the key stays optional, 1 by default.
+        let cfg: Config = toml::from_str(&implicit).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.inform.uplink_port(), 1);
+        parse(&implicit, "allowed_ports = [5]").validate().unwrap();
+        assert!(parse(&implicit, "allowed_ports = [1]").validate().is_err());
     }
 
     #[test]

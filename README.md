@@ -380,7 +380,7 @@ mac = "00:00:5e:00:53:01"              # the switch's own MAC (see "Which MAC")
 ip = "192.0.2.10"                      # IP shown in the controller
 hostname = "gs810emx"
 unifi_model = "auto"                   # or e.g. "USLP8P"
-uplink_port = 1                        # switch port cabled to the gateway / upstream switch
+uplink_port = 1                        # switch port cabled to the gateway / upstream switch (required with [control])
 state_file = "/data/state.json"
 
 [inform.uplink_neighbor]               # optional, recommended (see "Topology")
@@ -416,7 +416,7 @@ allowed_ports = [7, 8]                 # never the uplink, never the bridge host
 | `inform.hostname` | `switch-inform-bridge` | Name shown in the controller. |
 | `inform.unifi_model` | `auto` | UniFi model code to impersonate, or `auto` (from the port layout). |
 | `inform.firmware` | `7.6.11.17272` | Firmware version reported to the controller. |
-| `inform.uplink_port` | `1` | Switch port (1-based) cabled to the gateway or upstream switch. |
+| `inform.uplink_port` | `1` | Switch port (1-based) cabled to the gateway or upstream switch. **Required** when `control.enabled = true`: the bridge refuses to start rather than guess the port it must never disable. |
 | `inform.state_file` | required | Adoption state (device key), created with mode `0600`. |
 | `inform.uplink_neighbor.chassis_mac` | required in the table | MAC of the upstream device, as the controller shows it. Unicast, not `inform.mac`. |
 | `inform.uplink_neighbor.port` | required in the table | Port (1-based) of the upstream device the switch is plugged into. |
@@ -675,7 +675,7 @@ allowed_ports = [7, 8]
   longer reach the switch or the controller, so the port **cannot be enabled
   again from UniFi**: you would need the switch's web UI from another port, or
   a factory reset. The bridge cannot detect this for you; it only knows, and
-  refuses, `inform.uplink_port`.
+  refuses, `inform.uplink_port`, which must be set explicitly.
 * Start the bridge and read its log: after the first read, each allowed port is
   reported as `this port can be controlled`, or `CANNOT be controlled` with the
   reason. This check writes nothing.
@@ -684,6 +684,15 @@ allowed_ports = [7, 8]
   configuration the bridge receives only serves as its baseline: without this,
   your first click on a port would be that one, and would not be applied. The
   log says `port control has no baseline yet` until then.
+* **Never restore an old `state_file` (`state.json`) while `[control]` is
+  enabled.** It holds the last wish per port. With an older one, a setting that
+  has been in UniFi for a while looks like a new change: a port UniFi has as
+  disabled but the switch has enabled would be **disabled at start-up, without
+  any click**. If you must restore the file, stop the bridge and remove
+  `port_desired` from it first; the next configuration is then only a baseline.
+  For the same reason, after `port orders dropped: the state file cannot be
+  written`, the dropped change may be applied at the next restart: put the port
+  back in UniFi first if you no longer want it.
 
 ### What triggers a write
 
@@ -729,16 +738,17 @@ sequenceDiagram
     D->>SW: GET / (model must be the configured one)
     D->>SW: POST /homepage.html (login)
     D->>SW: GET /iss/specific/port_settings.html
-    Note over D: port already off: stop, log out.<br/>Forced speed, unknown value, label that<br/>cannot be echoed: refuse, log out
+    Note over D: port already off: stop, log out.<br/>Forced speed, unknown value, label that cannot<br/>be read or echoed: refuse, log out
     D->>SW: POST /iss/specific/port_settings.html (once)
     SW-->>D: SUCCESS (proves nothing)
     D->>SW: GET /iss/specific/port_settings.html (read-back)
     D->>SW: GET /iss/specific/logout.html
-    D-->>P: confirmed, not applied, or unknown
+    D-->>P: confirmed, not applied, unexpected, or unknown
 ```
 
 * **Only the read-back confirms.** The switch answers `SUCCESS` even when it
-  applies nothing.
+  applies nothing. "Enabled" means back to `Auto`: a port that comes back with
+  a forced speed is an error, not a success.
 * **No loop.** A write that was not applied, or whose result is unknown (e.g. a
   timeout), is never sent again in the same session. The next regular read
   tells; if the port is still in the old state, the bridge tries **once** more,
@@ -749,8 +759,14 @@ sequenceDiagram
 * **Nothing else changes.** The page's form always carries the port's flow
   control and label: both are echoed from the port's current row. A port with a
   forced speed (not `Auto`) is refused, since disabling it would lose that
-  speed. If the read-back shows any other setting changed, port control locks
-  itself until the bridge is restarted.
+  speed, and so is a port whose label the bridge is not sure to read whole
+  (shown in a form field, for example), since writing could erase it.
+* **Any other change locks port control** until the bridge is restarted: a
+  setting of another port, a label, a flow control, or the port itself in a
+  state that is neither the old nor the requested one. If the read-back fails,
+  the comparison is made on the next page read, before any other write. A
+  setting changed by hand in the switch's web UI in between locks it too. The
+  log says `LOCKED` and lists the changes.
 * **UniFi shows the switch's real state**, never the requested one: if a write
   fails, the port goes on being shown as it is. Allow up to about 40 s between
   the click and the new state.
@@ -798,8 +814,13 @@ sequenceDiagram
   controller configuration, upgrades and reboots are always logged and ignored.
 * **Logout on every path**: after success, errors, timeouts and panics; a
   cancelled read spawns its logout from `Drop`, and `SIGTERM` waits for the
-  session to finish. The session token is never reused after the logout. Each
-  session has a hard 8 s deadline (after it, only the logout may be sent).
+  session to finish. The session token is never reused after the logout. **One
+  exception**, in a write session: if the switch answers with its login page,
+  it has already closed the session. No logout is sent then, since it would
+  replay a dead token.
+* **Hard deadline per session**: 8 s for a read, 12 s for a write session (it
+  sends one request more). After it, only the logout may be sent. The port form
+  is not sent either if there is not enough time left to read the result back.
 * **At most one read per minute** (`poll.interval_secs` cannot go below 60),
   with exponential back-off on failures, one session at a time, write sessions
   included. Informs to the controller are served from a cache and never
@@ -903,8 +924,10 @@ speeds and names, no.
 **I disabled a port in UniFi and nothing happens.**
 Look at the log. `order REFUSED: this port is not in control.allowed_ports`:
 the port is not listed. `CANNOT be controlled`: the reason follows. `order
-FAILED`: the switch accepted the request but did not apply it; please open an
-issue. With no `order received` line at all, check that the log says `PORT
+FAILED`: the switch accepted the request but did not apply it, or applied
+something else; please open an issue. `port control is LOCKED`: a write changed
+something it should not have; check the listed ports in the switch's web UI,
+then restart the bridge. With no `order received` line at all, check that the log says `PORT
 CONTROL ENABLED` at start-up; if it also said `port control has no baseline
 yet`, your click was the baseline: put the port back to the state it has on the
 switch, then toggle it again.

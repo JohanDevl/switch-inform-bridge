@@ -365,6 +365,10 @@ impl PortControl {
                 error!(port, order, %reason, "order REFUSED: nothing written, no retry");
                 true
             }
+            Ok(WriteOutcome::Unexpected(state)) => {
+                error!(port, order, %state, "order FAILED: the write left the port in an unexpected state; no retry");
+                true
+            }
             Ok(WriteOutcome::NotApplied) => {
                 warn!(
                     port,
@@ -641,13 +645,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_refusal_is_final() {
-        let c = PortControl::new([5]);
-        c.submit(&[(5, false)]);
-        tokio::time::advance(SETTLE).await;
-        let w = expect_write(&c, &ports(&[(5, true)]));
-        assert!(c.finish(w, &Err(BackendError::Refused("forced speed".into()))));
-        assert_eq!(c.pending(), 0);
+    async fn a_refusal_or_an_unexpected_state_is_final() {
+        for result in [
+            Err(BackendError::Refused("forced speed".into())),
+            Ok(WriteOutcome::Unexpected("100M Full".into())),
+        ] {
+            let c = PortControl::new([5]);
+            c.submit(&[(5, false)]);
+            tokio::time::advance(SETTLE).await;
+            let w = expect_write(&c, &ports(&[(5, true)]));
+            assert!(c.finish(w, &result));
+            assert_eq!(c.pending(), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

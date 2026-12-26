@@ -106,6 +106,9 @@ pub struct PortSettings {
     pub flow_control: Option<String>,
     /// Port label, exactly as stored (HTML entities decoded).
     pub label: String,
+    /// Why `label` may not be the whole label. Such a label must not be sent
+    /// back: the switch would store what we failed to read.
+    pub label_doubt: Option<String>,
 }
 
 /// `PHYSICAL_MODE` of a port left on automatic negotiation.
@@ -126,6 +129,45 @@ impl PortSettings {
             _ => None,
         }
     }
+
+    /// Whether the port is in the exact state a port write asks for: `Auto`
+    /// or `Disable`. A forced speed is enabled, but no write asks for it.
+    pub fn is_set_to(&self, enabled: bool) -> bool {
+        let mode = if enabled {
+            PHYSICAL_MODE_AUTO
+        } else {
+            PHYSICAL_MODE_DISABLE
+        };
+        self.enabled() == Some(enabled) && self.physical_mode.as_deref() == Some(mode)
+    }
+}
+
+/// Port label of a cell: its text, not normalised (inner spaces are part of
+/// the label), and why that may not be the whole label. `description` is the
+/// same cell as read for display.
+fn port_label(cell: &ElementRef<'_>, description: &str) -> (String, Option<String>) {
+    let label = cell
+        .text()
+        .collect::<String>()
+        .replace('\u{a0}', " ")
+        .trim()
+        .to_string();
+    let fields: Vec<String> = cell
+        .select(&sel("input, textarea, select"))
+        .map(|f| match f.value().attr("value") {
+            Some(v) => v.to_string(),
+            None => f.text().collect(),
+        })
+        .filter(|v| !v.is_empty())
+        .collect();
+    let doubt = if !fields.is_empty() {
+        Some(format!("its cell contains a form field: {fields:?}"))
+    } else if label != description {
+        Some(format!("read as {label:?} and as {description:?}"))
+    } else {
+        None
+    };
+    (label, doubt)
 }
 
 /// Value of the only input called `name` in the row; `None` if there is none
@@ -200,6 +242,8 @@ pub fn port_settings(html: &str, ports: u16) -> Result<Vec<PortStatusRow>, Parse
             };
             Some(t).filter(|t| !t.is_empty())
         };
+        let (label, label_doubt) =
+            port_label(&cells[2], description.as_deref().unwrap_or_default());
         let status = text(&cells[3]);
         let up = matches!(
             status.to_ascii_uppercase().as_str(),
@@ -216,13 +260,8 @@ pub fn port_settings(html: &str, ports: u16) -> Result<Vec<PortStatusRow>, Parse
                 physical_mode: single_input(&cells, "PHYSICAL_MODE"),
                 physical_mode_text: text(&cells[4]),
                 flow_control: single_input(&cells, "FLOW_CONTROL_MODE"),
-                // Not `text()`: inner spaces are part of the label.
-                label: cells[2]
-                    .text()
-                    .collect::<String>()
-                    .replace('\u{a0}', " ")
-                    .trim()
-                    .to_string(),
+                label,
+                label_doubt,
             },
         });
     }
@@ -394,6 +433,7 @@ mod tests {
                     physical_mode_text: "Auto".into(),
                     flow_control: Some("1".into()),
                     label: "uplink".into(),
+                    label_doubt: None,
                 },
             }
         );
@@ -417,6 +457,13 @@ mod tests {
         assert_eq!(s(Some("1"), "Disable").enabled(), None);
         assert_eq!(s(Some("9"), "Auto").enabled(), None);
         assert_eq!(s(None, "Disable").enabled(), None);
+        // The states a write can ask for: a forced speed is not one of them.
+        assert!(s(Some("1"), "Auto").is_set_to(true));
+        assert!(s(Some("6"), "Disable").is_set_to(false));
+        assert!(!s(Some("5"), "100M Full").is_set_to(true));
+        assert!(!s(Some("1"), "Auto").is_set_to(false));
+        assert!(!s(Some("1"), "Disable").is_set_to(true));
+        assert!(!s(None, "Auto").is_set_to(true));
     }
 
     #[test]
@@ -427,6 +474,46 @@ mod tests {
         );
         let rows = port_settings(&html, 10).unwrap();
         assert_eq!(rows[0].settings.label, "Main  up(A) 1");
+    }
+
+    #[test]
+    fn a_label_that_may_be_incomplete_is_reported() {
+        let cell = |content: &str| {
+            let html = fixture("port_settings.html").replace(
+                "sel=\"input\">uplink<",
+                &format!("sel=\"input\">{content}<"),
+            );
+            port_settings(&html, 10).unwrap()[0].settings.clone()
+        };
+        for content in [
+            // Held in a form field, alone or next to a text.
+            "<input type=\"text\" value=\"Media Streaming\">",
+            "uplink<input type=\"hidden\" value=\"Media Streaming\">",
+            "uplink<input type=\"text\" value=\"uplink\">",
+            "<input value=\"\"><input value=\"Media Streaming\">",
+            "<textarea>uplink</textarea>",
+            "<select><option value=\"1\">uplink</option></select>",
+            // Two readings that differ.
+            "Media<br>Streaming",
+            "Main  uplink",
+        ] {
+            assert!(cell(content).label_doubt.is_some(), "{content}");
+        }
+        for (content, label) in [
+            ("", ""),
+            ("&nbsp;", ""),
+            ("Media Streaming", "Media Streaming"),
+            ("Media&nbsp;Streaming", "Media Streaming"),
+            ("Desk &#38; lamp &#40;A&#41;", "Desk & lamp (A)"),
+            ("uplink<input type=\"text\" value=\"\">", "uplink"),
+        ] {
+            let s = cell(content);
+            assert_eq!(
+                (s.label.as_str(), s.label_doubt),
+                (label, None),
+                "{content}"
+            );
+        }
     }
 
     #[test]
