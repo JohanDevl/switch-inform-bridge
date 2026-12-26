@@ -106,6 +106,12 @@ impl PortWrite {
                 "the port label cannot be read reliably, writing could erase it: {doubt}"
             ));
         }
+        if s.number_cell != port.to_string() {
+            return Err(format!(
+                "the port number cell shows {:?} instead of {port}: if that is a label, writing could erase it",
+                s.number_cell
+            ));
+        }
         if !label_ok(&w.label) {
             return Err(format!(
                 "the port label {:?} cannot be sent back safely (plain ASCII, {MAX_LABEL} characters at most)",
@@ -120,7 +126,7 @@ impl PortWrite {
     fn form(&self) -> Vec<(&'static str, String)> {
         vec![
             // The page sends a list of ports, each FOLLOWED by a semicolon. A
-            // bare number is answered with a success and applies nothing.
+            // bare number is answered the same way and applies nothing.
             ("PORT_NO", format!("{};", self.port)),
             ("PORT_DESCRIPTION", self.label.clone()),
             (
@@ -467,6 +473,16 @@ impl Session {
             )));
         }
         self.still_open(r.body)
+    }
+
+    /// Start of a reply for the log: one line, without markup (form fields
+    /// carry the session token) and with the token masked.
+    pub fn excerpt(&self, body: &str) -> String {
+        let mut text = parse::page_text(body);
+        if let Some(t) = &self.token {
+            text = text.replace(t.expose(), "[token]");
+        }
+        text.chars().take(80).collect()
     }
 
     /// After the login, the login page as an answer means that the switch

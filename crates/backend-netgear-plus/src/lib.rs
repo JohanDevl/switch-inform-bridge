@@ -14,11 +14,11 @@
 //! login, `GET port_settings.html`, at most one `POST port_settings.html`,
 //! `GET port_settings.html` again (the only accepted confirmation), logout.
 //! The form was documented on a GS110EMX by `python-netgear-switch-library`
-//! (Apache-2.0, no code reused); on the GS810EMX it is an **assumption** that
-//! the read-back checks at every write.
+//! (Apache-2.0, no code reused); a real GS810EMX accepts it too.
 //!
-//! Tested hardware: GS810EMX firmware 1.7.1.3. GS110EMX and XS512EM share the
-//! web UI according to `py-netgear-plus` but are **untested**.
+//! Tested hardware: GS810EMX firmware 1.7.1.3 (reads, and one unused port
+//! disabled then enabled). GS110EMX and XS512EM share the web UI according to
+//! `py-netgear-plus` but are **untested**.
 
 pub mod crypt;
 pub mod parse;
@@ -342,6 +342,7 @@ impl NetgearPlusBackend {
                 None => info!(
                     port = row.port,
                     enabled = ?row.settings.enabled(),
+                    label = ?row.settings.label,
                     "port control: this port can be controlled"
                 ),
                 Some(reason) => {
@@ -428,11 +429,13 @@ impl NetgearPlusBackend {
             }
         }
         let reply = reply?;
-        if reply.trim() != "SUCCESS" {
-            // Not an error yet: the read-back decides.
+        // The GS110EMX is documented to answer `SUCCESS`; the GS810EMX sends
+        // its port page. Neither proves anything: the read-back decides.
+        if reply.trim() != "SUCCESS" && !parse::is_port_settings_page(&reply) {
             warn!(
                 port,
-                reply = %reply.chars().take(80).collect::<String>(),
+                bytes = reply.len(),
+                reply = ?s.excerpt(&reply),
                 "unexpected reply to the port write"
             );
         }
@@ -508,6 +511,12 @@ fn unexpected_changes(w: &SentWrite, after: &[PortStatusRow]) -> Vec<String> {
                 "port {n} label: {:?} -> {:?}",
                 b.label_doubt.as_ref().unwrap_or(&b.label),
                 a.label_doubt.as_ref().unwrap_or(&a.label)
+            ));
+        }
+        if b.number_cell != a.number_cell {
+            out.push(format!(
+                "port {n} number cell: {:?} -> {:?}",
+                b.number_cell, a.number_cell
             ));
         }
     }
