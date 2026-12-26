@@ -2,14 +2,14 @@
 
 # switch-inform-bridge
 
-**Show a non-UniFi managed switch in UniFi Network: no flashing, no firmware change, read-only.**
+**Show a non-UniFi managed switch in UniFi Network: no flashing, no firmware change, read-only by default.**
 
 [![CI](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/JohanDevl/switch-inform-bridge?sort=semver)](https://github.com/JohanDevl/switch-inform-bridge/releases/latest)
 [![Image](https://img.shields.io/badge/ghcr.io-switch--inform--bridge-2496ED?logo=docker&logoColor=white)](https://github.com/JohanDevl/switch-inform-bridge/pkgs/container/switch-inform-bridge)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![MSRV](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](Cargo.toml)
-[![Switch access: read-only](https://img.shields.io/badge/switch%20access-read--only-success)](#safety-guarantees)
+[![Switch access: read-only by default](https://img.shields.io/badge/switch%20access-read--only%20by%20default-success)](#safety-guarantees)
 
 </div>
 
@@ -29,6 +29,7 @@ and its place in the topology.
 - [Supported hardware](#supported-hardware)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
+- [Port control (opt-in)](#port-control-opt-in)
 - [Safety guarantees](#safety-guarantees)
 - [Known limitations](#known-limitations)
 - [Troubleshooting and FAQ](#troubleshooting-and-faq)
@@ -48,13 +49,15 @@ with UniFi firmware. Rather than touching the switch, the bridge:
   key, periodic informs), with a UniFi model chosen from the real port layout;
 * **reads** the switch through the same web UI you would use, at most once a
   minute, with a strict allow-list of pages;
-* **never writes** to the switch. Configuration pushed by the controller (port
-  profiles, VLANs, PoE, firmware upgrades, reboots) is received, logged and
-  acknowledged so the device stays adopted, but it is **never applied**. This
-  version contains no code able to change a setting on the switch.
+* **does not write** to the switch by default. Configuration pushed by the
+  controller (port profiles, VLANs, PoE, firmware upgrades, reboots) is
+  received, logged and acknowledged so the device stays adopted, but it is
+  **not applied**. The one exception is opt-in: with
+  [port control](#port-control-opt-in), the controller can **enable and
+  disable** the ports you list, and nothing else.
 
-Nothing is installed on the switch and nothing changes on it: removing the
-bridge leaves the switch exactly as it was.
+Nothing is installed on the switch. Without port control nothing changes on it
+either: removing the bridge leaves the switch exactly as it was.
 
 ## How it works
 
@@ -75,11 +78,12 @@ flowchart LR
     POLL -- "last snapshot (an inform<br/>never triggers a read)" --> AG
     AG <--> ST
     AG -- "inform every ~10 s<br/>(AES-CBC / AES-GCM)" --> UC
-    UC -. "replies: logged,<br/>never applied to the switch" .-> AG
+    UC -. "replies: logged,<br/>not applied to the switch" .-> AG
 ```
 
 Two independent loops share the cache: the poller reads the switch, the
-agent informs the controller. A controller reply never reaches the switch.
+agent informs the controller. A controller reply does not reach the switch,
+unless [port control](#port-control-opt-in) is enabled.
 
 ```mermaid
 sequenceDiagram
@@ -191,7 +195,7 @@ Multi-arch image (`linux/amd64`, `linux/arm64`):
 ```yaml
 services:
   switch-inform-bridge:
-    image: ghcr.io/johandevl/switch-inform-bridge:latest   # or pin a version, e.g. :0.1.1
+    image: ghcr.io/johandevl/switch-inform-bridge:latest   # or pin a version, e.g. :0.2.0
     restart: unless-stopped
     stop_grace_period: 30s
     volumes:
@@ -248,7 +252,8 @@ switch (HTTP, port 80) and the controller (inform port, 8080 by default).
   that user (mode `0644`).
 * **Stop timeout (30 s).** On `SIGTERM` the bridge lets a switch session in
   progress finish and log out. The worst case (read hitting its 8 s deadline,
-  then the logout and its timeout) is about 17 s, more than Docker's default
+  then the logout and its timeout) is about 17 s, 21 s for a port control
+  session (12 s deadline), more than Docker's default
   10 s before `SIGKILL`: set `--stop-timeout 30` / `stop_grace_period: 30s`,
   otherwise a stop during a read can leave the switch's web session open
   until it times out on the switch.
@@ -260,7 +265,7 @@ ships static Linux binaries (musl, no runtime dependency) for `x86_64` and
 `aarch64`, with their SHA-256:
 
 ```sh
-v=0.1.1; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
+v=0.2.0; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
 base=https://github.com/JohanDevl/switch-inform-bridge/releases/download/v$v
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz"
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz.sha256"
@@ -319,7 +324,7 @@ stateDiagram-v2
     Startup --> Adopted : state_file adopted for inform.mac
     Pending --> Pending : inform with the factory key (AES-CBC)
     Pending --> Adopted : Adopt, then setparam delivering the device key
-    Adopted --> Adopted : noop, or setparam (logged, not applied)
+    Adopted --> Adopted : noop, or setparam (logged, see Port control)
     Adopted --> Pending : setdefault (device forgotten)
 
     Pending : Pending adoption
@@ -346,8 +351,9 @@ session in progress finish and log out before exiting.
 2. Stop and remove the container (`docker compose down`).
 3. Delete the state volume (`docker volume rm <project>_switch-inform-bridge-data`).
 
-Nothing has to be undone on the switch: the bridge never changes its
-configuration.
+Without port control, nothing has to be undone on the switch: the bridge never
+changes its configuration. With it, enable the ports you disabled first (in the
+controller, or later in the switch's web UI: *Port Status*, speed `Auto`).
 
 ## Configuration
 
@@ -386,6 +392,10 @@ port_mac = "00:00:5e:00:53:05"         # optional: MAC of that port (LLDP port I
 mac = "00:00:5e:00:53:21"
 port = 3
 name = "nas"
+
+[control]                              # optional, OFF by default (see "Port control")
+enabled = true
+allowed_ports = [7, 8]                 # never the uplink, never the bridge host's port
 ```
 
 ### Reference
@@ -415,6 +425,8 @@ name = "nas"
 | `inform.static_clients[].mac` | required in an entry | MAC of a client plugged into the switch. Unicast, declared once, neither `inform.mac` nor the uplink neighbour. |
 | `inform.static_clients[].port` | required in an entry | Switch port (1-based) it is plugged into; must exist, never `uplink_port`. |
 | `inform.static_clients[].name` | none | Free text for you; never sent to the controller. |
+| `control.enabled` | `false` | Let the controller enable and disable the ports of `allowed_ports`. GS810EMX only. See [Port control](#port-control-opt-in). |
+| `control.allowed_ports` | `[]` | Explicit list of ports (1-based). The bridge refuses to start if it contains `uplink_port` (even with `enabled = false`), a port the switch does not have, or a duplicate. |
 
 ### Which MAC
 
@@ -634,6 +646,120 @@ device-level `bytes`, `rx_bytes`, `tx_bytes`, `*-r`, `rx_rate`, `tx_rate`
 Rates appear two poll intervals after the start (the first interval has no
 previous read), then change once per read.
 
+## Port control (opt-in)
+
+With `[control]`, disabling or enabling a port in UniFi Network (device ->
+Ports -> the port -> *Disabled* / *Active*) does it on the switch. **Only this
+setting, only for the ports you list.** VLANs, speed, port names, flow control
+and PoE are still not applied.
+
+```toml
+[control]
+enabled = true
+allowed_ports = [7, 8]
+```
+
+> **Status: not yet confirmed on real GS810EMX hardware.** The form the bridge
+> sends was documented and verified on a **GS110EMX**, a sibling with the same
+> web UI, by
+> [`python-netgear-switch-library`](https://github.com/mithro/python-netgear-switch-library).
+> That the GS810EMX (firmware 1.7.1.3) accepts the same one is an
+> **assumption**. The bridge does not trust it: every write is checked by
+> reading the page back. Try it first on a port with nothing plugged in.
+
+### Before you enable it
+
+* **Never list the port of the host the bridge runs on**, nor any port on the
+  path between the bridge, the switch and the controller (a downstream switch,
+  a NAS that hosts the controller...). Once it is disabled, the bridge can no
+  longer reach the switch or the controller, so the port **cannot be enabled
+  again from UniFi**: you would need the switch's web UI from another port, or
+  a factory reset. The bridge cannot detect this for you; it only knows, and
+  refuses, `inform.uplink_port`.
+* Start the bridge and read its log: after the first read, each allowed port is
+  reported as `this port can be controlled`, or `CANNOT be controlled` with the
+  reason. This check writes nothing.
+
+### What triggers a write
+
+UniFi Network has no "disable port 7" message: it sends its **whole**
+configuration again, at adoption and whenever any setting changes. In it, a
+disabled port has one more line, `switch.port.7.status=disabled`; an enabled
+port has none (observed with Network 10.6.109). The bridge therefore acts on
+**changes** only:
+
+```mermaid
+flowchart TD
+    M["configuration received (setparam)"] --> K{"port described<br/>and readable?"}
+    K -- no --> N["keep the last known wish"]
+    K -- yes --> F{"first one since<br/>the adoption?"}
+    F -- yes --> B["baseline: record it,<br/>write nothing"]
+    F -- no --> C{"differs from the<br/>last wish recorded?"}
+    C -- no --> Z["nothing to do"]
+    C -- yes --> A{"port in<br/>allowed_ports?"}
+    A -- no --> R["refused, logged"]
+    A -- yes --> S["wait 5 s: last state wins"]
+    S --> D{"differs from the<br/>state read on the switch?"}
+    D -- no --> Z
+    D -- yes --> W["one write session"]
+```
+
+* The last wish per port is kept in `state_file`. Adopting, forgetting and
+  adopting again, restarting the bridge or changing another setting writes
+  nothing. A change made in UniFi while the bridge was stopped is applied when
+  it comes back.
+* A missing or unreadable line never means "disabled".
+* When the bridge adopted by an earlier version starts with port control for
+  the first time, it asks the controller for its configuration to get the
+  baseline, a few seconds after the start.
+* If UniFi and the switch disagree (a port disabled in the switch's web UI, a
+  different baseline), the bridge logs it once and **corrects nothing**.
+
+### One write session
+
+```mermaid
+sequenceDiagram
+    participant P as Poller
+    participant D as Driver session
+    participant SW as Switch web UI
+
+    P->>D: set_port_enabled(7, off), never during a read
+    D->>SW: GET / (model must be the configured one)
+    D->>SW: POST /homepage.html (login)
+    D->>SW: GET /iss/specific/port_settings.html
+    Note over D: port already off: stop, log out.<br/>Forced speed, unknown value, label that<br/>cannot be echoed: refuse, log out
+    D->>SW: POST /iss/specific/port_settings.html (once)
+    SW-->>D: SUCCESS (proves nothing)
+    D->>SW: GET /iss/specific/port_settings.html (read-back)
+    D->>SW: GET /iss/specific/logout.html
+    D-->>P: confirmed, not applied, or unknown
+```
+
+* **Only the read-back confirms.** The switch answers `SUCCESS` even when it
+  applies nothing.
+* **No loop.** A write that was not applied, or whose result is unknown (e.g. a
+  timeout), is never sent again in the same session. The next regular read
+  tells; if the port is still in the old state, the bridge tries **once** more,
+  then logs an error and gives up. An order that cannot be carried out within
+  10 minutes (switch unreachable) is abandoned rather than applied late.
+* **Rate limit**: one port per session, at least 30 s between two write
+  sessions and 10 s between a write and a read.
+* **Nothing else changes.** The page's form always carries the port's flow
+  control and label: both are echoed from the port's current row. A port with a
+  forced speed (not `Auto`) is refused, since disabling it would lose that
+  speed. If the read-back shows any other setting changed, port control locks
+  itself until the bridge is restarted.
+* **UniFi shows the switch's real state**, never the requested one: if a write
+  fails, the port goes on being shown as it is. Allow up to about 40 s between
+  the click and the new state.
+
+### Turning it off
+
+Set `enabled = false` (or remove the section) and restart the bridge: it is
+read-only again. Going back to a 0.1 image also works with the same
+`state_file`, once the `[control]` section is removed (0.1 rejects unknown
+sections). Neither changes the ports: enable the ones you disabled first.
+
 ## Safety guarantees
 
 The switch is a production device with a fragile web UI: consumer "Plus"
@@ -659,19 +785,23 @@ sequenceDiagram
     D-->>P: snapshot or error
 ```
 
-* **One POST per read, the login.** Nothing else is ever posted to the
-  switch; a second POST is refused.
+* **One POST per read, the login.** A second POST is refused.
 * **Allow-list of these five requests**: every other method or path is
   refused by a guard before reaching the network.
+* **No write unless you enable [port control](#port-control-opt-in).** Then,
+  and only in a session opened for one given port and state, one more request
+  is allowed, once: the port form. A second guard checks its content field by
+  field (the port, the state, and no other field or value) before it is sent.
+  Without `[control]`, the bridge sends exactly the requests above. Other
+  controller configuration, upgrades and reboots are always logged and ignored.
 * **Logout on every path**: after success, errors, timeouts and panics; a
   cancelled read spawns its logout from `Drop`, and `SIGTERM` waits for the
   session to finish. The session token is never reused after the logout. Each
   session has a hard 8 s deadline (after it, only the logout may be sent).
 * **At most one read per minute** (`poll.interval_secs` cannot go below 60),
-  with exponential back-off on failures, one session at a time. Informs to
-  the controller are served from a cache and never trigger a read.
-* **No write path**: the driver has no code able to change a setting.
-  Controller configuration, upgrades and reboots are logged and ignored.
+  with exponential back-off on failures, one session at a time, write sessions
+  included. Informs to the controller are served from a cache and never
+  trigger a read.
 * **Secrets**: the password comes from a file or an environment variable,
   never the command line; it is never logged and is zeroed on drop. The
   device key lives only in the `0600` state file.
@@ -685,9 +815,14 @@ later). Do not run two tools that read the same switch.
 
 ## Known limitations
 
-* **Read-only**: port enable/disable, VLANs, names and PoE set in the
-  controller are not applied (they are logged). The controller may show
-  settings that do not exist on the switch.
+* **Almost read-only**: VLANs, speeds, names and PoE set in the controller are
+  not applied (they are logged). Enabling and disabling a port is, if you
+  [opt in](#port-control-opt-in). The controller may show settings that do not
+  exist on the switch.
+* **Port control is an assumption on the GS810EMX** until it has been confirmed
+  on real hardware, and is not available for the other models. Without it, the
+  administrative state of the ports is not reported: a port disabled in the
+  switch's web UI is shown as enabled and down.
 * **No MAC address table on the EMx.** The GS810EMX/EMx web UI has no MAC
   address table page: none in the NETGEAR user manuals (GS810EMX, GS110EMX),
   none in `py-netgear-plus`'s EMx pages, and the HOME page's "switch
@@ -759,9 +894,22 @@ Configure `[inform.uplink_neighbor]` with the gateway's MAC and port, and
 Rates need two successful reads: they appear about two poll intervals after
 the start.
 
-**Can it change VLANs or disable a port?**
-No. This version is read-only by design; a write path would need its own
-design and review.
+**Can it disable a port? Change VLANs?**
+A port, yes, if you enable [port control](#port-control-opt-in) for it. VLANs,
+speeds and names, no.
+
+**I disabled a port in UniFi and nothing happens.**
+Look at the log. `order REFUSED: this port is not in control.allowed_ports`:
+the port is not listed. `CANNOT be controlled`: the reason follows. `order
+FAILED`: the switch accepted the request but did not apply it; please open an
+issue. With no `order received` line at all, check that the log says `PORT
+CONTROL ENABLED` at start-up.
+
+**UniFi and the switch disagree about a port.**
+The bridge never corrects a difference by itself (the log says `the
+controller's setting differs from the switch`). Toggle the port in UniFi to the
+state it already has on the switch (nothing is written), then to the one you
+want.
 
 **Can I try it without a switch?**
 Yes: `switch.fixtures_dir` runs the full stack against captured, anonymised
@@ -793,7 +941,8 @@ flowchart LR
      it on every path;
    * leave the write methods (`set_port_enabled`, `set_port_vlans`) and
      `write_capabilities()` at their defaults (unsupported) until the write
-     path has its own design and review.
+     path has its own design and review. `set_port_enabled` makes one complete
+     session with at most one write, and reports what the read-back shows.
 2. Add one arm in `crates/bridge/src/drivers.rs`.
 3. Ship anonymised fixtures and parser tests; mark the model untested until it
    has run against real hardware.
@@ -812,6 +961,12 @@ cargo test --workspace --locked
 `switch.fixtures_dir` runs the full stack against the anonymised pages in
 `crates/backend-netgear-plus/fixtures/gs810emx` without any switch. Inform
 codec vectors and their independent generators are in `tests/vectors/`.
+
+Port control needs a switch that can change: `cargo run -p
+switch-inform-netgear-plus --example fake_switch -- 127.0.0.1:8081` starts the
+fake one used by the tests (password `fixture`). With
+`switch.host = "127.0.0.1:8081"` and a throwaway controller, the whole chain
+can be tried without any hardware.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch flow.
 
 ## Versioning and releases
@@ -855,14 +1010,14 @@ Image tags on `ghcr.io/johandevl/switch-inform-bridge` (multi-arch
 
 | Tag | Moves | Built from |
 |---|---|---|
-| `X.Y.Z` (e.g. `0.1.1`) | never | a release |
-| `X.Y` (e.g. `0.1`) | to the latest patch of that line | `main` |
+| `X.Y.Z` (e.g. `0.2.0`) | never | a release |
+| `X.Y` (e.g. `0.2`) | to the latest patch of that line | `main` |
 | `latest` | to the latest release | `main` |
 | `main` | with each release | `main` |
 | `develop` | with each push to `develop` | `develop` (pre-release, for testing) |
 | `sha-<short>` | never | a `develop` commit |
 
-Pin a version (`:0.1.1` or `:0.1`) in production.
+Pin a version (`:0.2.0` or `:0.2`) in production.
 
 ## Credits
 
@@ -873,6 +1028,10 @@ Pin a version (`:0.1.1` or `:0.1`) in production.
   (Apache-2.0): knowledge of the NETGEAR "Plus" EMx web UI (`EMxSeries` login,
   `merge_hash`, page layout); the fixtures follow its sample pages. No code is
   copied (the project ships no NOTICE file).
+* [`mithro/python-netgear-switch-library`](https://github.com/mithro/python-netgear-switch-library)
+  (Apache-2.0): documentation of the EMx port form, taken from a real GS110EMX
+  (field names and values, the `PORT_NO` semicolon, the `SUCCESS` reply that
+  proves nothing). No code is copied.
 * Protocol documentation and prior art:
   [The unofficial guide to UniFi - Inform](https://jrjparks.github.io/unofficial-unifi-guide/protocols/inform.html),
   [`amd989/unifi-gateway`](https://github.com/amd989/unifi-gateway),

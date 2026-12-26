@@ -93,6 +93,52 @@ pub struct PortStatusRow {
     pub up: bool,
     pub speed_mbps: u32,
     pub full_duplex: bool,
+    pub settings: PortSettings,
+}
+
+/// Current settings of a port, as the page's own form would send them back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortSettings {
+    /// "Speed" setting: value and text of the `PHYSICAL_MODE` cell.
+    pub physical_mode: Option<String>,
+    pub physical_mode_text: String,
+    /// `FLOW_CONTROL_MODE` value.
+    pub flow_control: Option<String>,
+    /// Port label, exactly as stored (HTML entities decoded).
+    pub label: String,
+}
+
+/// `PHYSICAL_MODE` of a port left on automatic negotiation.
+pub const PHYSICAL_MODE_AUTO: &str = "1";
+/// `PHYSICAL_MODE` of a disabled port: the page has no separate on/off control.
+pub const PHYSICAL_MODE_DISABLE: &str = "6";
+
+impl PortSettings {
+    /// Administrative state. `None` when the value is missing, unknown or not
+    /// the one the page's text announces.
+    pub fn enabled(&self) -> Option<bool> {
+        let text = self.physical_mode_text.as_str();
+        match self.physical_mode.as_deref()? {
+            PHYSICAL_MODE_AUTO if text.eq_ignore_ascii_case("Auto") => Some(true),
+            PHYSICAL_MODE_DISABLE if text.eq_ignore_ascii_case("Disable") => Some(false),
+            // Forced speeds: 10M/100M, half/full.
+            "2" | "3" | "4" | "5" if !text.eq_ignore_ascii_case("Disable") => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// Value of the only input called `name` in the row; `None` if there is none
+/// or more than one.
+fn single_input(cells: &[ElementRef<'_>], name: &str) -> Option<String> {
+    let input = sel("input");
+    let mut values = cells
+        .iter()
+        .flat_map(|c| c.select(&input))
+        .filter(|i| i.value().attr("name") == Some(name))
+        .filter_map(|i| i.value().attr("value"));
+    let first = values.next()?.trim().to_string();
+    (values.next().is_none() && !first.is_empty()).then_some(first)
 }
 
 /// Parse a "Linked Speed" cell: `10G Full`, `2.5G Full`, `1000M Full`, `100M Half`, `No Speed`...
@@ -166,6 +212,18 @@ pub fn port_settings(html: &str, ports: u16) -> Result<Vec<PortStatusRow>, Parse
             up,
             speed_mbps: if up { speed } else { 0 },
             full_duplex: up && full,
+            settings: PortSettings {
+                physical_mode: single_input(&cells, "PHYSICAL_MODE"),
+                physical_mode_text: text(&cells[4]),
+                flow_control: single_input(&cells, "FLOW_CONTROL_MODE"),
+                // Not `text()`: inner spaces are part of the label.
+                label: cells[2]
+                    .text()
+                    .collect::<String>()
+                    .replace('\u{a0}', " ")
+                    .trim()
+                    .to_string(),
+            },
         });
     }
     check_ports(
@@ -330,13 +388,45 @@ mod tests {
                 description: Some("uplink".into()),
                 up: true,
                 speed_mbps: 10_000,
-                full_duplex: true
+                full_duplex: true,
+                settings: PortSettings {
+                    physical_mode: Some("1".into()),
+                    physical_mode_text: "Auto".into(),
+                    flow_control: Some("1".into()),
+                    label: "uplink".into(),
+                },
             }
         );
         assert_eq!(rows[1].speed_mbps, 100);
         assert_eq!(rows[2].speed_mbps, 1_000);
         assert!(!rows[3].up && rows[3].speed_mbps == 0);
         assert!(rows[4..].iter().all(|r| !r.up));
+    }
+
+    #[test]
+    fn administrative_state_needs_a_known_and_consistent_value() {
+        let s = |mode: Option<&str>, text: &str| PortSettings {
+            physical_mode: mode.map(Into::into),
+            physical_mode_text: text.into(),
+            ..Default::default()
+        };
+        assert_eq!(s(Some("1"), "Auto").enabled(), Some(true));
+        assert_eq!(s(Some("6"), "Disable").enabled(), Some(false));
+        assert_eq!(s(Some("5"), "100M Full").enabled(), Some(true));
+        assert_eq!(s(Some("6"), "Auto").enabled(), None);
+        assert_eq!(s(Some("1"), "Disable").enabled(), None);
+        assert_eq!(s(Some("9"), "Auto").enabled(), None);
+        assert_eq!(s(None, "Disable").enabled(), None);
+    }
+
+    #[test]
+    fn labels_are_kept_as_stored() {
+        let html = fixture("port_settings.html").replace(
+            "sel=\"input\">uplink<",
+            "sel=\"input\">Main  up&#40;A&#41;&nbsp;1<",
+        );
+        let rows = port_settings(&html, 10).unwrap();
+        assert_eq!(rows[0].settings.label, "Main  up(A) 1");
     }
 
     #[test]

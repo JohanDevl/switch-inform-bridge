@@ -15,7 +15,7 @@ use switch_inform_core::poller::{self, PollPolicy, SnapshotCache};
 use switch_inform_core::state::StateStore;
 use switch_inform_core::{
     models, AuthKey, BackendError, HardwareInfo, PortMedia, PortSpec, PortState, SwitchBackend,
-    SwitchSnapshot,
+    SwitchSnapshot, WriteReport,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -63,7 +63,11 @@ impl SwitchBackend for CountingBackend {
             uptime_s: None,
         })
     }
-    async fn set_port_enabled(&self, _port: u16, _enabled: bool) -> Result<(), BackendError> {
+    async fn set_port_enabled(
+        &self,
+        _port: u16,
+        _enabled: bool,
+    ) -> Result<WriteReport, BackendError> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         Err(BackendError::Unsupported)
     }
@@ -116,8 +120,7 @@ async fn fake_controller(listener: TcpListener, seen: Arc<Mutex<Vec<(Cipher, Val
             json!({
                 "_type": "setparam",
                 "mgmt_cfg": format!("cfgversion=abc\nauthkey={DEVICE_KEY}\nuse_aes_gcm=true\n"),
-                "system_cfg": "switch.port.3.enabled=disabled\n",
-                "port_overrides": [{"port_idx": 3, "enable": false}]
+                "system_cfg": "switch.port.3.name=Port 3\nswitch.port.3.status=disabled\nswitch.port.3.opmode=switch\n"
             })
         } else {
             json!({"_type": "noop", "interval": 10})
@@ -156,6 +159,7 @@ fn agent(
         store: StateStore::new(dir.path().join("state.json")),
         started: Instant::now(),
         stale_after,
+        control: None,
     }
 }
 

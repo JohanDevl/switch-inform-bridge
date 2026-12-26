@@ -846,6 +846,7 @@ mod tests {
                     speed_mbps: 10_000,
                     full_duplex: true,
                     enabled: true,
+                    admin_read: None,
                     rx_bytes: 5,
                     tx_bytes: 6,
                     rx_crc_errors: 1,

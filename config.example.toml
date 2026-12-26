@@ -51,3 +51,12 @@ state_file = "/data/state.json"        # adoption key, created with mode 0600
 # [[inform.static_clients]]
 # mac = "00:00:5e:00:53:22"
 # port = 4
+
+# Optional, OFF by default: let the controller enable and disable switch ports.
+# Without this section the bridge is read-only. Nothing else is ever applied.
+# uplink_port is refused here. NEVER list the port of the host this bridge runs
+# on (nor a port leading to it): once disabled, it could not be enabled again
+# from the controller. See "Port control" in the README before enabling.
+# [control]
+# enabled = true
+# allowed_ports = [7, 8]               # only these ports can be switched
