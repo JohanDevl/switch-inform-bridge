@@ -2,13 +2,18 @@
 
 Screenshots and diagrams referenced from the main [README](../README.md).
 
-Planned screenshots (from a lab controller, not from a real network):
+Screenshots (from a lab controller, not from a real network):
 
 | File | Shows |
 |---|---|
-| `device-ports.png` | The bridged switch in UniFi Network: port list, speeds, traffic. |
-| `topology.png` | The topology view: gateway -> switch (uplink port resolved) -> declared clients. |
-| `adoption.png` | The device pending adoption (`USW Pro 8 PoE`). |
+| `device-ports.png` | The bridged switch in UniFi Network: port list, speeds, what is connected. |
+| `topology.png` | The topology view: upstream switch -> switch -> declared clients. |
+| `device.png` | The device panel: model, uplink port resolved, ports, clients, address. |
+| `adoption.png` | The device pending adoption (`USW Pro 8 PoE`), next to two adopted ones. |
+
+Taken in UniFi Network 10.6.111 with the bridge 0.2.0. The upstream switch is a
+second bridge in lab mode. More ports are up than in the fixtures of the
+repository, and the clients were named in the controller.
 
 Rules for any image added here:
 
