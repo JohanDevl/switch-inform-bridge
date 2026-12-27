@@ -19,7 +19,7 @@ Documentation only: the program is the same as 0.2.0.
 
 ### Added
 
-- README: link to the project's website, <https://switch-inform-bridge.johandev.com>,
+- README: link to the project's website, <https://switchbridge.johandev.com>,
   and to the two articles about the project, in English and French.
 - README: screenshots of a GS810EMX in UniFi Network (ports, topology, device
   panel, adoption), taken in a throwaway controller with the bridge in lab mode.

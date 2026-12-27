@@ -4,12 +4,12 @@
 
 **Show a non-UniFi managed switch in UniFi Network: no flashing, no firmware change, read-only by default.**
 
-**[switch-inform-bridge.johandev.com](https://switch-inform-bridge.johandev.com)**
+**[switchbridge.johandev.com](https://switchbridge.johandev.com)**
 
 [![CI](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/JohanDevl/switch-inform-bridge?sort=semver)](https://github.com/JohanDevl/switch-inform-bridge/releases/latest)
 [![Image](https://img.shields.io/badge/ghcr.io-switch--inform--bridge-2496ED?logo=docker&logoColor=white)](https://github.com/JohanDevl/switch-inform-bridge/pkgs/container/switch-inform-bridge)
-[![Website](https://img.shields.io/badge/website-switch--inform--bridge.johandev.com-10484A)](https://switch-inform-bridge.johandev.com)
+[![Website](https://img.shields.io/badge/website-switchbridge.johandev.com-10484A)](https://switchbridge.johandev.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![MSRV](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](Cargo.toml)
 [![Switch access: read-only by default](https://img.shields.io/badge/switch%20access-read--only%20by%20default-success)](#safety-guarantees)
