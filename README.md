@@ -4,9 +4,12 @@
 
 **Show a non-UniFi managed switch in UniFi Network: no flashing, no firmware change, read-only by default.**
 
+**[switchbridge.johandev.com](https://switchbridge.johandev.com)**
+
 [![CI](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JohanDevl/switch-inform-bridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/JohanDevl/switch-inform-bridge?sort=semver)](https://github.com/JohanDevl/switch-inform-bridge/releases/latest)
 [![Image](https://img.shields.io/badge/ghcr.io-switch--inform--bridge-2496ED?logo=docker&logoColor=white)](https://github.com/JohanDevl/switch-inform-bridge/pkgs/container/switch-inform-bridge)
+[![Website](https://img.shields.io/badge/website-switchbridge.johandev.com-10484A)](https://switchbridge.johandev.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![MSRV](https://img.shields.io/badge/MSRV-1.88-orange?logo=rust)](Cargo.toml)
 [![Switch access: read-only by default](https://img.shields.io/badge/switch%20access-read--only%20by%20default-success)](#safety-guarantees)
@@ -26,6 +29,7 @@ and its place in the topology.
 
 - [Why an inform proxy](#why-an-inform-proxy)
 - [How it works](#how-it-works)
+- [Screenshots](#screenshots)
 - [Supported hardware](#supported-hardware)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
@@ -36,6 +40,7 @@ and its place in the topology.
 - [Adding a driver](#adding-a-driver)
 - [Development](#development)
 - [Versioning and releases](#versioning-and-releases)
+- [Articles](#articles)
 - [Credits](#credits)
 - [License](#license)
 
@@ -133,8 +138,16 @@ sequenceDiagram
   shows a steady rate instead of zeros and spikes (see
   [Traffic counters](#traffic-counters)).
 
-Screenshots of the result in UniFi Network belong in [`docs/`](docs/), with
-documentation values only (see [docs/README.md](docs/README.md)).
+## Screenshots
+
+Taken in a throwaway UniFi Network 10.6 controller, with the bridge in lab mode:
+names and addresses are invented (see [docs/README.md](docs/README.md)).
+
+![The port list of a GS810EMX in UniFi Network: ports 1 and 2 at 10 GbE, ports 3 and 4 at 1 GbE, port 6 at 100 Mb/s, the others without a link](docs/device-ports.png)
+
+| Topology | Device |
+|---|---|
+| <img src="docs/topology.png" width="520" alt="The topology: a core switch, below it the GS810EMX, and below that three declared clients"> | <img src="docs/device.png" width="300" alt="The device panel: USW Pro 8 PoE, connected to port 5 of the core switch, with its ports, clients and address"> |
 
 ## Supported hardware
 
@@ -195,7 +208,7 @@ Multi-arch image (`linux/amd64`, `linux/arm64`):
 ```yaml
 services:
   switch-inform-bridge:
-    image: ghcr.io/johandevl/switch-inform-bridge:latest   # or pin a version, e.g. :0.2.0
+    image: ghcr.io/johandevl/switch-inform-bridge:latest   # or pin a version, e.g. :0.2.1
     restart: unless-stopped
     stop_grace_period: 30s
     volumes:
@@ -265,7 +278,7 @@ ships static Linux binaries (musl, no runtime dependency) for `x86_64` and
 `aarch64`, with their SHA-256:
 
 ```sh
-v=0.2.0; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
+v=0.2.1; t=x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl
 base=https://github.com/JohanDevl/switch-inform-bridge/releases/download/v$v
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz"
 curl -fLO "$base/switch-inform-bridge-v$v-$t.tar.gz.sha256"
@@ -309,7 +322,11 @@ switch-inform-bridge --config config.toml run        # the daemon (default)
 ### Adoption
 
 1. Start the bridge. It informs the controller with the factory key; the
-   device appears as **pending adoption** (`USW Pro 8 PoE` for a GS810EMX).
+   device appears as **pending adoption** (`USW Pro 8 PoE` for a GS810EMX), here
+   on the last line:
+
+   ![A list of devices in UniFi Network: two are online, and a USW Pro 8 PoE says Click to Adopt](docs/adoption.png)
+
 2. Click **Adopt** in the controller. The controller answers with the device
    key; the bridge stores it in `state_file` and switches to AES-GCM.
 3. The device becomes **Online** with its ports, speeds and counters.
@@ -1050,14 +1067,23 @@ Image tags on `ghcr.io/johandevl/switch-inform-bridge` (multi-arch
 
 | Tag | Moves | Built from |
 |---|---|---|
-| `X.Y.Z` (e.g. `0.2.0`) | never | a release |
+| `X.Y.Z` (e.g. `0.2.1`) | never | a release |
 | `X.Y` (e.g. `0.2`) | to the latest patch of that line | `main` |
 | `latest` | to the latest release | `main` |
 | `main` | with each release | `main` |
 | `develop` | with each push to `develop` | `develop` (pre-release, for testing) |
 | `sha-<short>` | never | a `develop` commit |
 
-Pin a version (`:0.2.0` or `:0.2`) in production.
+Pin a version (`:0.2.1` or `:0.2`) in production.
+
+## Articles
+
+Two articles on the author's blog tell how the bridge was made and tested:
+
+* [Making a NETGEAR switch show up in UniFi Network, without flashing or replacing it](https://blog.johandev.com/en/posts/netgear-switch-in-unifi-network)
+  ([en français](https://blog.johandev.com/posts/switch-netgear-dans-unifi)), written for version 0.1;
+* [Disabling a NETGEAR switch port from UniFi, and checking that nothing else changed](https://blog.johandev.com/en/posts/disable-netgear-switch-port-from-unifi)
+  ([en français](https://blog.johandev.com/posts/switch-netgear-couper-port-unifi)).
 
 ## Credits
 

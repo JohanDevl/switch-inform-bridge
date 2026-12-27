@@ -13,6 +13,17 @@ While the version is `0.y.z`, a minor bump may change the configuration format.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+Documentation only: the program is the same as 0.2.0.
+
+### Added
+
+- README: link to the project's website, <https://switchbridge.johandev.com>,
+  and to the two articles about the project, in English and French.
+- README: screenshots of a GS810EMX in UniFi Network (ports, topology, device
+  panel, adoption), taken in a throwaway controller with the bridge in lab mode.
+
 ## [0.2.0] - 2026-12-26
 
 **Port control**, opt-in: enabling and disabling switch ports from UniFi
@@ -143,7 +154,8 @@ NETGEAR GS810EMX since 2026-12-21.
 - On a site with a UniFi OS gateway, the uplink rate the controller shows is
   computed by the gateway, not from the bridge's counters.
 
-[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/JohanDevl/switch-inform-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/JohanDevl/switch-inform-bridge/releases/tag/v0.1.0
